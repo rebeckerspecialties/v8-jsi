@@ -31,6 +31,14 @@ namespace trap_handler {
 
 #if V8_TRAP_HANDLER_SUPPORTED
 
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+
+bool RegisterDefaultTrapHandler() { return false; }
+
+void RemoveTrapHandler() {}
+
+#else  // WINAPI_PARTITION_DESKTOP
+
 namespace {
 
 // A handle to our registered exception handler, so that we can remove it
@@ -53,6 +61,8 @@ void RemoveTrapHandler() {
   RemoveVectoredExceptionHandler(g_registered_handler);
   g_registered_handler = nullptr;
 }
+
+#endif  // WINAPI_PARTITION_DESKTOP
 
 #endif  // V8_TRAP_HANDLER_SUPPORTED
 

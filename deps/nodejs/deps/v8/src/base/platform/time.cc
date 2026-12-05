@@ -33,7 +33,9 @@
 #include <windows.h>
 
 // This has to come after windows.h.
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 #include <mmsystem.h>  // For timeGetTime().
+#endif
 
 #include <atomic>
 
@@ -524,7 +526,13 @@ namespace {
 // We define a wrapper to adapt between the __stdcall and __cdecl call of the
 // mock function, and to avoid a static constructor.  Assigning an import to a
 // function pointer directly would require setup code to fetch from the IAT.
-DWORD timeGetTimeWrapper() { return timeGetTime(); }
+DWORD timeGetTimeWrapper() {
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  return static_cast<DWORD>(GetTickCount64());
+#else
+  return timeGetTime();
+#endif
+}
 
 DWORD (*g_tick_function)(void) = &timeGetTimeWrapper;
 
@@ -703,7 +711,8 @@ TimeTicks InitialTimeTicksNowFunction() {
   return g_time_ticks_now_function();
 }
 
-#if V8_HOST_ARCH_ARM64
+#if V8_HOST_ARCH_ARM64 || \
+    (defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP))
 // From MSDN, FILETIME "Contains a 64-bit value representing the number of
 // 100-nanosecond intervals since January 1, 1601 (UTC)."
 int64_t FileTimeToMicroseconds(const FILETIME& ft) {
@@ -821,13 +830,13 @@ ThreadTicks ThreadTicks::Now() {
 ThreadTicks ThreadTicks::GetForThread(const HANDLE& thread_handle) {
   DCHECK(IsSupported());
 
-#if V8_HOST_ARCH_ARM64
+#if V8_HOST_ARCH_ARM64 || \
+    (defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP))
   // QueryThreadCycleTime versus TSCTicksPerSecond doesn't have much relation to
   // actual elapsed time on Windows on Arm, because QueryThreadCycleTime is
   // backed by the actual number of CPU cycles executed, rather than a
-  // constant-rate timer like Intel. To work around this, use GetThreadTimes
-  // (which isn't as accurate but is meaningful as a measure of elapsed
-  // per-thread time).
+  // constant-rate timer like Intel, and QueryThreadCycleTime is desktop-only
+  // under WINAPI_FAMILY_APP. Use GetThreadTimes instead.
   FILETIME creation_time, exit_time, kernel_time, user_time;
   ::GetThreadTimes(thread_handle, &creation_time, &exit_time, &kernel_time,
                    &user_time);
@@ -859,7 +868,8 @@ bool ThreadTicks::IsSupportedWin() {
 
 // static
 void ThreadTicks::WaitUntilInitializedWin() {
-#ifndef V8_HOST_ARCH_ARM64
+#if !defined(V8_HOST_ARCH_ARM64) && \
+    !(defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP))
   while (TSCTicksPerSecond() == 0) ::Sleep(10);
 #endif
 }

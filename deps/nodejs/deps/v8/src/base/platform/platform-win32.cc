@@ -19,14 +19,22 @@
 
 #include <windows.h>
 
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+#define V8_WIN_UWP 1
+#else
+#define V8_WIN_UWP 0
+#endif
+
 // This has to come after windows.h.
+#include <malloc.h>             // For _msize()
+#include <processthreadsapi.h>  // For GetProcessMitigationPolicy().
+#if !V8_WIN_UWP
 #include <VersionHelpers.h>
 #include <dbghelp.h>            // For SymLoadModule64 and al.
-#include <malloc.h>             // For _msize()
 #include <mmsystem.h>           // For timeGetTime().
-#include <processthreadsapi.h>  // For GetProcessMitigationPolicy().
 #include <psapi.h>              // For GetProcessMemoryInfo().
 #include <tlhelp32.h>           // For Module32First and al.
+#endif
 
 #include <limits>
 #include <optional>
@@ -159,8 +167,10 @@ class WindowsTimezoneCache : public TimezoneCache {
     // Just return if timezone information has already been initialized.
     if (initialized_) return;
 
+#if !V8_WIN_UWP
     // Initialize POSIX time zone data.
     _tzset();
+#endif
     // Obtain timezone information from operating system.
     memset(&tzinfo_, 0, sizeof(tzinfo_));
     if (GetTimeZoneInformation(&tzinfo_) == TIME_ZONE_ID_INVALID) {
@@ -335,6 +345,9 @@ double Win32Time::ToJSTime() {
 
 // Set timestamp to current time.
 void Win32Time::SetToCurrentTime() {
+#if V8_WIN_UWP
+  GetSystemTimePreciseAsFileTime(&this->time_.ft_);
+#else
   // The default GetSystemTimeAsFileTime has a ~15.5ms resolution.
   // Because we're fast, we like fast timers which have at least a
   // 1ms resolution.
@@ -386,6 +399,7 @@ void Win32Time::SetToCurrentTime() {
   // Finally, compute the actual time.  Why is this so hard.
   DWORD elapsed = ticks_now - init_ticks;
   this->time_.t_ = init_time.t_ + (static_cast<int64_t>(elapsed) * 10000);
+#endif
 }
 
 
@@ -486,6 +500,9 @@ int OS::GetUserTime(uint32_t* secs,  uint32_t* usecs) {
 }
 
 int OS::GetPeakMemoryUsageKb() {
+#if V8_WIN_UWP
+  return -1;
+#else
   constexpr int KB = 1024;
 
   PROCESS_MEMORY_COUNTERS mem_counters;
@@ -496,6 +513,7 @@ int OS::GetPeakMemoryUsageKb() {
   if (ret == 0) return -1;
 
   return static_cast<int>(mem_counters.PeakWorkingSetSize / KB);
+#endif
 }
 
 // Returns current time as the number of milliseconds since
@@ -568,6 +586,7 @@ void OS::ExitProcess(int exit_code) {
 // facility using OutputDebugString. This output goes to the active debugger
 // for the process (if any). Else the output can be monitored using DBMON.EXE.
 
+#if !V8_WIN_UWP
 enum OutputMode {
   UNKNOWN,  // Output method has not yet been determined.
   CONSOLE,  // Output is written to stdout.
@@ -575,10 +594,14 @@ enum OutputMode {
 };
 
 static OutputMode output_mode = UNKNOWN;  // Current output mode.
+#endif
 
 
 // Determine if the process has a console for output.
 static bool HasConsole() {
+#if V8_WIN_UWP
+  return false;
+#else
   // Only check the first time. Eventual race conditions are not a problem,
   // because all threads will eventually determine the same mode.
   if (output_mode == UNKNOWN) {
@@ -593,6 +616,7 @@ static bool HasConsole() {
       output_mode = ODS;
   }
   return output_mode == CONSOLE;
+#endif
 }
 
 
@@ -636,7 +660,12 @@ FILE* OS::FOpen(const char* path, const char* mode) {
 
 
 bool OS::Remove(const char* path) {
+#if V8_WIN_UWP
+  std::wstring utf16_path = ConvertUtf8StringToUtf16(path);
+  return (DeleteFileW(utf16_path.c_str()) != 0);
+#else
   return (DeleteFileA(path) != 0);
+#endif
 }
 
 char OS::DirectorySeparator() { return '\\'; }
@@ -647,6 +676,9 @@ bool OS::isDirectorySeparator(const char ch) {
 
 
 FILE* OS::OpenTemporaryFile() {
+#if V8_WIN_UWP
+  return nullptr;
+#else
   // tmpfile_s tries to use the root dir, don't use it.
   char tempPathBuffer[MAX_PATH];
   DWORD path_result = 0;
@@ -661,6 +693,7 @@ FILE* OS::OpenTemporaryFile() {
     Remove(tempNameBuffer);  // Delete on close.
   }
   return result;
+#endif
 }
 
 
@@ -753,6 +786,15 @@ static LazyMutex rng_mutex = LAZY_MUTEX_INITIALIZER;
 namespace {
 
 bool UserShadowStackEnabled() {
+#if V8_WIN_UWP
+  PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY uss_policy{};
+  if (!::GetProcessMitigationPolicy(GetCurrentProcess(),
+                                    ProcessUserShadowStackPolicy, &uss_policy,
+                                    sizeof(uss_policy))) {
+    return false;
+  }
+  return uss_policy.EnableUserShadowStack;
+#else
   auto is_user_cet_available_in_environment =
       reinterpret_cast<decltype(&IsUserCetAvailableInEnvironment)>(
           ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"),
@@ -778,6 +820,7 @@ bool UserShadowStackEnabled() {
   }
 
   return uss_policy.EnableUserShadowStack;
+#endif
 }
 
 }  // namespace
@@ -786,6 +829,7 @@ void OS::Initialize(const char* const gc_fake_mmap) {
   // This is only used on Posix, we don't need to use it for anything.
 }
 
+#if !V8_WIN_UWP
 typedef PVOID(__stdcall* VirtualAlloc2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
                                           MEM_EXTENDED_PARAMETER*, ULONG);
 VirtualAlloc2_t VirtualAlloc2 = nullptr;
@@ -797,8 +841,10 @@ MapViewOfFile3_t MapViewOfFile3 = nullptr;
 
 typedef PVOID(__stdcall* UnmapViewOfFile2_t)(HANDLE, PVOID, ULONG);
 UnmapViewOfFile2_t UnmapViewOfFile2 = nullptr;
+#endif
 
 void OS::EnsureWin32MemoryAPILoaded() {
+#if !V8_WIN_UWP
   static bool loaded = false;
   if (!loaded) {
     VirtualAlloc2 = (VirtualAlloc2_t)GetProcAddress(
@@ -812,6 +858,7 @@ void OS::EnsureWin32MemoryAPILoaded() {
 
     loaded = true;
   }
+#endif
 }
 
 // static
@@ -894,13 +941,21 @@ DWORD GetProtectionFromMemoryPermission(OS::MemoryPermission access) {
     case OS::MemoryPermission::kReadWrite:
       return PAGE_READWRITE;
     case OS::MemoryPermission::kReadWriteExecute:
+#if V8_WIN_UWP
+      return PAGE_EXECUTE_READWRITE | PAGE_TARGETS_INVALID;
+#else
       if (IsWindows10OrGreater())
         return PAGE_EXECUTE_READWRITE | PAGE_TARGETS_INVALID;
       return PAGE_EXECUTE_READWRITE;
+#endif
     case OS::MemoryPermission::kReadExecute:
+#if V8_WIN_UWP
+      return PAGE_EXECUTE_READ | PAGE_TARGETS_INVALID;
+#else
       if (IsWindows10OrGreater())
         return PAGE_EXECUTE_READ | PAGE_TARGETS_INVALID;
       return PAGE_EXECUTE_READ;
+#endif
   }
   UNREACHABLE();
 }
@@ -921,14 +976,41 @@ DWORD GetFileViewAccessFromMemoryPermission(OS::MemoryPermission access) {
   UNREACHABLE();
 }
 
+#if V8_WIN_UWP
+bool IsExecuteProtection(DWORD protect) {
+  const DWORD base = protect & 0xFF;
+  return base == PAGE_EXECUTE || base == PAGE_EXECUTE_READ ||
+         base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+}
+#endif
+
 void* VirtualAllocWrapper(void* address, size_t size, DWORD flags,
                           DWORD protect) {
+#if V8_WIN_UWP
+  const bool want_exec = IsExecuteProtection(protect);
+  const DWORD alloc_protect = want_exec ? PAGE_READWRITE : protect;
+  void* ptr = ::VirtualAlloc2FromApp(GetCurrentProcess(), address, size, flags,
+                                     alloc_protect, nullptr, 0);
+  if (ptr != nullptr && want_exec && (flags & MEM_COMMIT) != 0) {
+    ULONG old_protect = 0;
+    if (!::VirtualProtectFromApp(ptr, size, protect, &old_protect)) {
+      DWORD err = ::GetLastError();
+      if ((flags & MEM_RESERVE) != 0) {
+        ::VirtualFree(ptr, 0, MEM_RELEASE);
+      }
+      ::SetLastError(err);
+      return nullptr;
+    }
+  }
+  return ptr;
+#else
   if (VirtualAlloc2) {
     return VirtualAlloc2(GetCurrentProcess(), address, size, flags, protect,
                          NULL, 0);
   } else {
     return VirtualAlloc(address, size, flags, protect);
   }
+#endif
 }
 
 uint8_t* VirtualAllocWithHint(size_t size, DWORD flags, DWORD protect,
@@ -1029,11 +1111,15 @@ void* OS::AllocateShared(void* hint, size_t size, MemoryPermission permission,
   DCHECK_EQ(0, size % AllocatePageSize());
   DCHECK_EQ(0, offset % AllocatePageSize());
 
+  DWORD access = GetFileViewAccessFromMemoryPermission(permission);
+  HANDLE file_mapping = handle.GetPlatformHandle();
+#if V8_WIN_UWP
+  USE(hint);
+  return ::MapViewOfFileFromApp(file_mapping, access, offset, size);
+#else
   DWORD off_hi = static_cast<DWORD>(offset >> 32);
   DWORD off_lo = static_cast<DWORD>(offset);
-  DWORD access = GetFileViewAccessFromMemoryPermission(permission);
 
-  HANDLE file_mapping = handle.GetPlatformHandle();
   void* result =
       MapViewOfFileEx(file_mapping, access, off_hi, off_lo, size, hint);
 
@@ -1043,6 +1129,7 @@ void* OS::AllocateShared(void* hint, size_t size, MemoryPermission permission,
   }
 
   return result;
+#endif
 }
 
 // static
@@ -1079,8 +1166,13 @@ void OS::SetDataReadOnly(void* address, size_t size) {
   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
   DCHECK_EQ(0, size % CommitPageSize());
 
+#if V8_WIN_UWP
+  ULONG old_protection;
+  CHECK(::VirtualProtectFromApp(address, size, PAGE_READONLY, &old_protection));
+#else
   DWORD old_protection;
   CHECK(VirtualProtect(address, size, PAGE_READONLY, &old_protection));
+#endif
   CHECK(old_protection == PAGE_READWRITE || old_protection == PAGE_WRITECOPY);
 }
 
@@ -1099,6 +1191,9 @@ bool OS::RecommitPages(void* address, size_t size, MemoryPermission access) {
 bool OS::DiscardSystemPages(void* address, size_t size) {
   // On Windows, discarded pages are not returned to the system immediately and
   // not guaranteed to be zeroed when returned to the application.
+#if V8_WIN_UWP
+  if (::DiscardVirtualMemory(address, size) == 0) return true;
+#else
   using DiscardVirtualMemoryFunction =
       DWORD(WINAPI*)(PVOID virtualAddress, SIZE_T size);
   static std::atomic<DiscardVirtualMemoryFunction> discard_virtual_memory(
@@ -1115,6 +1210,7 @@ bool OS::DiscardSystemPages(void* address, size_t size) {
     DWORD ret = discard_function(address, size);
     if (!ret) return true;
   }
+#endif
   // DiscardVirtualMemory is buggy in Win10 SP0, so fall back to MEM_RESET on
   // failure.
   void* ptr = VirtualAllocWrapper(address, size, MEM_RESET, PAGE_READWRITE);
@@ -1142,8 +1238,12 @@ bool OS::SealPages(void* address, size_t size) { return false; }
 
 // static
 bool OS::CanReserveAddressSpace() {
+#if V8_WIN_UWP
+  return true;
+#else
   return VirtualAlloc2 != nullptr && MapViewOfFile3 != nullptr &&
          UnmapViewOfFile2 != nullptr;
+#endif
 }
 
 // static
@@ -1177,8 +1277,13 @@ void OS::FreeAddressSpaceReservation(AddressSpaceReservation reservation) {
 // static
 std::optional<SharedMemoryHandle> OS::CreateSharedMemoryHandleForTesting(
     size_t size) {
+#if V8_WIN_UWP
+  HANDLE handle = ::CreateFileMappingFromApp(INVALID_HANDLE_VALUE, nullptr,
+                                             PAGE_READWRITE, size, nullptr);
+#else
   HANDLE handle = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr,
                                     PAGE_READWRITE, 0, size, nullptr);
+#endif
   if (!handle) return std::nullopt;
   return SharedMemoryHandle::FromPlatformHandle(handle);
 }
@@ -1248,7 +1353,11 @@ void PreciseSleepTimer::Sleep(TimeDelta interval) const {
                          arg_to_completion_routine, resume));
 
   DWORD timeout_interval = INFINITE;  // Return only when the object is signaled
+#if V8_WIN_UWP
+  CHECK_EQ(WAIT_OBJECT_0, WaitForSingleObjectEx(timer_, timeout_interval, FALSE));
+#else
   CHECK_EQ(WAIT_OBJECT_0, WaitForSingleObject(timer_, timeout_interval));
+#endif
 }
 
 void OS::Abort() {
@@ -1320,6 +1429,37 @@ OS::MemoryMappedFile* OS::MemoryMappedFile::open(const char* name,
   }
 
   std::wstring utf16_name = ConvertUtf8StringToUtf16(name);
+#if V8_WIN_UWP
+  HANDLE file = ::CreateFile2(utf16_name.c_str(), access,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              OPEN_EXISTING, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return nullptr;
+
+  FILE_STANDARD_INFO file_info{};
+  if (!::GetFileInformationByHandleEx(file, FileStandardInfo, &file_info,
+                                      sizeof(file_info))) {
+    CloseHandle(file);
+    return nullptr;
+  }
+  uint64_t size = static_cast<uint64_t>(file_info.EndOfFile.QuadPart);
+  if (size == 0) return new Win32MemoryMappedFile(file, nullptr, nullptr, 0);
+
+  ULONG protection =
+      (mode == FileMode::kReadOnly) ? PAGE_READONLY : PAGE_READWRITE;
+  HANDLE file_mapping =
+      ::CreateFileMappingFromApp(file, nullptr, protection, size, nullptr);
+  if (file_mapping == nullptr) {
+    CloseHandle(file);
+    return nullptr;
+  }
+
+  ULONG view_access =
+      (mode == FileMode::kReadOnly) ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS;
+  void* memory = ::MapViewOfFileFromApp(file_mapping, view_access, 0,
+                                        static_cast<SIZE_T>(size));
+  return new Win32MemoryMappedFile(file, file_mapping, memory,
+                                   static_cast<size_t>(size));
+#else
   HANDLE file = CreateFileW(utf16_name.c_str(), access,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             OPEN_EXISTING, 0, nullptr);
@@ -1340,12 +1480,30 @@ OS::MemoryMappedFile* OS::MemoryMappedFile::open(const char* name,
       (mode == FileMode::kReadOnly) ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS;
   void* memory = MapViewOfFile(file_mapping, view_access, 0, 0, size);
   return new Win32MemoryMappedFile(file, file_mapping, memory, size);
+#endif
 }
 
 // static
 OS::MemoryMappedFile* OS::MemoryMappedFile::create(const char* name,
                                                    size_t size, void* initial) {
   std::wstring utf16_name = ConvertUtf8StringToUtf16(name);
+#if V8_WIN_UWP
+  HANDLE file = ::CreateFile2(utf16_name.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_ALWAYS,
+                              nullptr);
+  if (file == INVALID_HANDLE_VALUE) return nullptr;
+  if (size == 0) return new Win32MemoryMappedFile(file, nullptr, nullptr, 0);
+  HANDLE file_mapping = ::CreateFileMappingFromApp(
+      file, nullptr, PAGE_READWRITE, static_cast<ULONG64>(size), nullptr);
+  if (file_mapping == nullptr) {
+    CloseHandle(file);
+    return nullptr;
+  }
+  void* memory =
+      ::MapViewOfFileFromApp(file_mapping, FILE_MAP_ALL_ACCESS, 0, size);
+  if (memory) memmove(memory, initial, size);
+  return new Win32MemoryMappedFile(file, file_mapping, memory, size);
+#else
   // Open a physical file.
   HANDLE file = CreateFileW(utf16_name.c_str(), GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -1360,6 +1518,7 @@ OS::MemoryMappedFile* OS::MemoryMappedFile::create(const char* name,
   void* memory = MapViewOfFile(file_mapping, FILE_MAP_ALL_ACCESS, 0, 0, size);
   if (memory) memmove(memory, initial, size);
   return new Win32MemoryMappedFile(file, file_mapping, memory, size);
+#endif
 }
 
 
@@ -1400,13 +1559,17 @@ bool AddressSpaceReservation::MergePlaceholders(void* address, size_t size) {
 bool AddressSpaceReservation::Allocate(void* address, size_t size,
                                        OS::MemoryPermission access) {
   DCHECK(Contains(address, size));
-  CHECK(VirtualAlloc2);
   DWORD flags = (access == OS::MemoryPermission::kNoAccess)
                     ? MEM_RESERVE | MEM_REPLACE_PLACEHOLDER
                     : MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER;
   DWORD protect = GetProtectionFromMemoryPermission(access);
+#if V8_WIN_UWP
+  return VirtualAllocWrapper(address, size, flags, protect) != nullptr;
+#else
+  CHECK(VirtualAlloc2);
   return VirtualAlloc2(GetCurrentProcess(), address, size, flags, protect,
                        nullptr, 0);
+#endif
 }
 
 bool AddressSpaceReservation::Free(void* address, size_t size) {
@@ -1419,20 +1582,42 @@ bool AddressSpaceReservation::AllocateShared(void* address, size_t size,
                                              SharedMemoryHandle handle,
                                              uint64_t offset) {
   DCHECK(Contains(address, size));
-  CHECK(MapViewOfFile3);
-
   DWORD protect = GetProtectionFromMemoryPermission(access);
   HANDLE file_mapping = handle.GetPlatformHandle();
+#if V8_WIN_UWP
+  const bool want_exec = IsExecuteProtection(protect);
+  const ULONG map_protect = want_exec ? PAGE_READWRITE : protect;
+  void* ptr = ::MapViewOfFile3FromApp(file_mapping, GetCurrentProcess(),
+                                      address, offset, size,
+                                      MEM_REPLACE_PLACEHOLDER, map_protect,
+                                      nullptr, 0);
+  if (ptr != nullptr && want_exec) {
+    ULONG old_protect = 0;
+    if (!::VirtualProtectFromApp(ptr, size, protect, &old_protect)) {
+      ::UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
+      return false;
+    }
+  }
+  return ptr != nullptr;
+#else
+  CHECK(MapViewOfFile3);
+
   return MapViewOfFile3(file_mapping, GetCurrentProcess(), address, offset,
                         size, MEM_REPLACE_PLACEHOLDER, protect, nullptr, 0);
+#endif
 }
 
 bool AddressSpaceReservation::FreeShared(void* address, size_t size) {
   DCHECK(Contains(address, size));
+#if V8_WIN_UWP
+  return ::UnmapViewOfFile2(GetCurrentProcess(), address,
+                            MEM_PRESERVE_PLACEHOLDER);
+#else
   CHECK(UnmapViewOfFile2);
 
   return UnmapViewOfFile2(GetCurrentProcess(), address,
                           MEM_PRESERVE_PLACEHOLDER);
+#endif
 }
 
 bool AddressSpaceReservation::SetPermissions(void* address, size_t size,
@@ -1498,8 +1683,8 @@ bool AddressSpaceReservation::DecommitPages(void* address, size_t size) {
 #define VOID void
 #endif
 
-// DbgHelp isn't supported on MinGW yet
-#ifndef __MINGW32__
+// DbgHelp isn't supported on MinGW or UWP.
+#if !defined(__MINGW32__) && !V8_WIN_UWP
 // DbgHelp.h functions.
 using DLL_FUNC_TYPE(SymInitialize) = BOOL(__stdcall*)(IN HANDLE hProcess,
                                                       IN PSTR UserSearchPath,
@@ -1719,6 +1904,7 @@ int OS::ActivationFrameAlignment() {
 
 #if defined(V8_OS_WIN)
 void EnsureConsoleOutputWin32() {
+#if !V8_WIN_UWP
   UINT new_flags =
       SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
   UINT existing_flags = SetErrorMode(new_flags);
@@ -1732,6 +1918,7 @@ void EnsureConsoleOutputWin32() {
   _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
   _set_error_mode(_OUT_TO_STDERR);
 #endif  // defined(_MSC_VER)
+#endif  // !V8_WIN_UWP
 }
 #endif  // defined(V8_OS_WIN)
 
@@ -1796,32 +1983,53 @@ bool Thread::Start() {
 // Wait for thread to terminate.
 void Thread::Join() {
   if (data_->thread_id_ != GetCurrentThreadId()) {
+#if V8_WIN_UWP
+    WaitForSingleObjectEx(data_->thread_, INFINITE, FALSE);
+#else
     WaitForSingleObject(data_->thread_, INFINITE);
+#endif
   }
 }
 
 
 Thread::LocalStorageKey Thread::CreateThreadLocalKey() {
+#if V8_WIN_UWP
+  DWORD result = FlsAlloc(nullptr);
+  DCHECK(result != FLS_OUT_OF_INDEXES);
+#else
   DWORD result = TlsAlloc();
   DCHECK(result != TLS_OUT_OF_INDEXES);
+#endif
   return static_cast<LocalStorageKey>(result);
 }
 
 
 void Thread::DeleteThreadLocalKey(LocalStorageKey key) {
+#if V8_WIN_UWP
+  BOOL result = FlsFree(static_cast<DWORD>(key));
+#else
   BOOL result = TlsFree(static_cast<DWORD>(key));
+#endif
   USE(result);
   DCHECK(result);
 }
 
 
 void* Thread::GetThreadLocal(LocalStorageKey key) {
+#if V8_WIN_UWP
+  return FlsGetValue(static_cast<DWORD>(key));
+#else
   return TlsGetValue(static_cast<DWORD>(key));
+#endif
 }
 
 
 void Thread::SetThreadLocal(LocalStorageKey key, void* value) {
+#if V8_WIN_UWP
+  BOOL result = FlsSetValue(static_cast<DWORD>(key), value);
+#else
   BOOL result = TlsSetValue(static_cast<DWORD>(key), value);
+#endif
   USE(result);
   DCHECK(result);
 }

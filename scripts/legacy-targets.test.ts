@@ -8,20 +8,21 @@ import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { repoRoot } from "./build-common.ts";
 
-function evaluate(properties: string[]): { status: number | null; stdout: string; stderr: string } {
+function evaluate(properties: string[], appPlatform: "win32" | "uwp" = "win32"): { status: number | null; stdout: string; stderr: string } {
   const root = fs.mkdtempSync(path.join(tmpdir(), "legacy-targets-"));
+  const targetsName = appPlatform === "uwp" ? "ReactNative.V8Jsi.Windows.UWP.targets" : "ReactNative.V8Jsi.Windows.targets";
   try {
     const native = path.join(root, "build/native");
     fs.mkdirSync(native, { recursive: true });
-    fs.copyFileSync(path.join(repoRoot, "ReactNative.V8Jsi.Windows.targets"), path.join(native, "ReactNative.V8Jsi.Windows.targets"));
+    fs.copyFileSync(path.join(repoRoot, targetsName), path.join(native, targetsName));
     for (const config of ["Debug", "Release"]) for (const arch of ["x86", "x64", "arm64"]) {
-      const cell = path.join(root, "lib/win32", config, arch);
+      const cell = path.join(root, `lib/${appPlatform}`, config, arch);
       fs.mkdirSync(cell, { recursive: true });
-      fs.writeFileSync(path.join(cell, "v8jsi.dll"), `${config}/${arch}`);
+      fs.writeFileSync(path.join(cell, "v8jsi.dll"), `${appPlatform}/${config}/${arch}`);
     }
     const project = path.join(root, "consumer.proj");
     fs.writeFileSync(project, `<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-      <Import Project="build/native/ReactNative.V8Jsi.Windows.targets"/>
+      <Import Project="build/native/${targetsName}"/>
       <ItemGroup><Link Include="link"/><ClCompile Include="source"/></ItemGroup>
       <Target Name="PrepareForBuild"/>
       <Target Name="Check" DependsOnTargets="PrepareForBuild">
@@ -45,17 +46,19 @@ function evaluate(properties: string[]): { status: number | null; stdout: string
 }
 
 // Platform and configuration select distinct package cells, including the Win32 alias.
-for (const config of ["Debug", "Release"]) for (const [platform, arch] of [["Win32", "x86"], ["x64", "x64"], ["ARM64", "ARM64"]]) {
-  test(`${platform} ${config} links, delay-loads and copies only the selected legacy DLL`, () => {
-    const result = evaluate([`Platform=${platform}`, `Configuration=${config}`]);
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, new RegExp(`LIB=.*lib\\\\win32\\\\${config}\\\\${arch};`));
-    assert.match(result.stdout, /DEP=v8jsi\.dll\.lib;/);
-    assert.match(result.stdout, /DELAY=v8jsi\.dll;/);
-    assert.match(result.stdout, /INCLUDE=.*include;/);
-    assert.match(result.stdout, /COPY=.*v8jsi\.dll\s/);
-    assert.doesNotMatch(result.stdout, /\.pdb|MSB3030/);
-  });
+for (const appPlatform of ["win32", "uwp"] as const) {
+  for (const config of ["Debug", "Release"]) for (const [platform, arch] of [["Win32", "x86"], ["x64", "x64"], ["ARM64", "ARM64"]]) {
+    test(`${appPlatform} ${platform} ${config} links, delay-loads and copies only the selected legacy DLL`, () => {
+      const result = evaluate([`Platform=${platform}`, `Configuration=${config}`], appPlatform);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stdout, new RegExp(`LIB=.*lib\\\\${appPlatform}\\\\${config}\\\\${arch};`));
+      assert.match(result.stdout, /DEP=v8jsi\.dll\.lib;/);
+      assert.match(result.stdout, /DELAY=v8jsi\.dll;/);
+      assert.match(result.stdout, /INCLUDE=.*include;/);
+      assert.match(result.stdout, /COPY=.*v8jsi\.dll\s/);
+      assert.doesNotMatch(result.stdout, /\.pdb|MSB3030/);
+    });
+  }
 }
 for (const value of ["true", "false", "0"]) {
   test(`nonempty V8JsiNoDLLCopy=${value} retains the original no-copy semantics`, () => {
@@ -70,9 +73,11 @@ test("explicit V8Platform takes precedence over Platform", () => {
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /LIB=.*Release\\x86;/);
 });
-test("sandbox requests fail before copying any payload", () => {
-  const result = evaluate(["Platform=x64", "Configuration=Release", "UseV8Sandbox=True"]);
-  assert.notEqual(result.status, 0);
-  assert.match(result.stdout, /UseV8Sandbox is not supported/);
-  assert.doesNotMatch(result.stdout, /COPY=/);
-});
+for (const appPlatform of ["win32", "uwp"] as const) {
+  test(`${appPlatform} sandbox requests fail before copying any payload`, () => {
+    const result = evaluate(["Platform=x64", "Configuration=Release", "UseV8Sandbox=True"], appPlatform);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, /UseV8Sandbox is not supported/);
+    assert.doesNotMatch(result.stdout, /COPY=/);
+  });
+}

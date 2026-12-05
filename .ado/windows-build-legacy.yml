@@ -3,6 +3,9 @@ parameters:
   type: string
 - name: buildConfiguration
   type: string
+- name: appPlatform
+  type: string
+  default: win32
 - name: isPublish
   type: boolean
   default: false
@@ -10,17 +13,22 @@ parameters:
 steps:
 - template: /.ado/overlay-version-config.yml@self
 - pwsh: |
-    node scripts/legacy-build.ts --platform ${{ parameters.buildPlatform }} --configuration ${{ lower(parameters.buildConfiguration) }}
-  displayName: Build v8jsi.dll
+    node scripts/legacy-build.ts --platform ${{ parameters.buildPlatform }} --configuration ${{ lower(parameters.buildConfiguration) }} --app-platform ${{ parameters.appPlatform }}
+  displayName: Build v8jsi.dll (${{ parameters.appPlatform }})
   workingDirectory: $(Build.SourcesDirectory)
 - pwsh: |
-    node scripts/legacy-build.ts --no-build --test --check --platform ${{ parameters.buildPlatform }} --configuration ${{ lower(parameters.buildConfiguration) }}
-  displayName: Legacy suites and hardening gates
+    node scripts/legacy-build.ts --no-build --test --check --platform ${{ parameters.buildPlatform }} --configuration ${{ lower(parameters.buildConfiguration) }} --app-platform ${{ parameters.appPlatform }}
+  displayName: Legacy ${{ parameters.appPlatform }} suites and hardening gates
   workingDirectory: $(Build.SourcesDirectory)
 - pwsh: |
-    node scripts/legacy-build.ts --no-build --stage "$(Build.StagingDirectory)\out\pkg-staging" --platform ${{ parameters.buildPlatform }} --configuration ${{ lower(parameters.buildConfiguration) }}
-  displayName: Stage legacy DLL, import library, and separate full PDB
+    node scripts/legacy-build.ts --no-build --stage "$(Build.StagingDirectory)\out\pkg-staging" --platform ${{ parameters.buildPlatform }} --configuration ${{ lower(parameters.buildConfiguration) }} --app-platform ${{ parameters.appPlatform }}
+  displayName: Stage legacy ${{ parameters.appPlatform }} DLL, import library, and separate full PDB
   workingDirectory: $(Build.SourcesDirectory)
+- ${{ if eq(parameters.appPlatform, 'uwp') }}:
+  - pwsh: |
+      ./tests/legacy-acceptance/run-uwp-smoke.ps1 -StageDir "$(Build.StagingDirectory)\out\pkg-staging" -Platform ${{ parameters.buildPlatform }} -Configuration ${{ parameters.buildConfiguration }}
+    displayName: Run UWP AppContainer smoke test (with and without codeGeneration)
+    workingDirectory: $(Build.SourcesDirectory)
 - ${{ if parameters.isPublish }}:
   - template: /.ado/templates/esrp-codesign-binaries.yml@self
     parameters:
@@ -29,7 +37,7 @@ steps:
       keyCode: CP-230012
   - pwsh: |
       Get-ChildItem -LiteralPath "$(Build.StagingDirectory)\out\pkg-staging" -Filter "CodeSignSummary-*.md" -File -ErrorAction Stop | Remove-Item -Force -ErrorAction Stop
-      $dll = "$(Build.StagingDirectory)\out\pkg-staging\lib\win32\${{ parameters.buildConfiguration }}\${{ parameters.buildPlatform }}\v8jsi.dll"
+      $dll = "$(Build.StagingDirectory)\out\pkg-staging\lib\${{ parameters.appPlatform }}\${{ parameters.buildConfiguration }}\${{ parameters.buildPlatform }}\v8jsi.dll"
       $signature = Get-AuthenticodeSignature $dll
       if ($signature.Status -ne 'Valid') { throw 'Legacy DLL signature is not valid' }
       # The symbol image must be the exact signed DLL that goes into the package.

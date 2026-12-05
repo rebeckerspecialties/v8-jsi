@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+  <metadata>
+    <id>ReactNative.V8Jsi.Windows.UWP</id>
+    <version>$Version$</version>
+    <!-- VERSION_DETAILS => V8 version: $v8Version; Git revision: $gitRevision -->
+    <description>Contains a Windows UWP implementation of the V8 JSI wrapper for ReactNative ($VersionDetails$)</description>
+    <authors>Facebook, Google, Microsoft</authors>
+    <projectUrl>https://github.com/microsoft/v8-jsi</projectUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <repository type="git" url="$RepoUri$" commit="$CommitId$" />
+  </metadata>
+  <files>
+    <file src="$nugetroot$\lib\uwp\**\*.*" target="lib\uwp" exclude="**\*.pdb;**\args.gn;**\*.iobj;**\*.ipdb;**\*.exp;**\*.ilk" />
+    <file src="$nugetroot$\build\**\*.*" target="build" exclude="**\*.targets;**\*.iobj;**\*.ipdb;**\*.exp;**\*.ilk" />
+    <file src="$nugetroot$\build\native\ReactNative.V8Jsi.Windows.UWP.targets" target="build\native\ReactNative.V8Jsi.Windows.UWP.targets" />
+    <file src="$nugetroot$\license\*.*" target="license"/>
+  </files>
+</package>

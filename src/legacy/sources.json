@@ -269,8 +269,8 @@
       "revision": "5424838ddaf",
       "kind": "ported",
       "sha256": "a6746e07b3456e7e00f1c6171b97d37264317cc8d9b364d9ec1606aa38a5487a",
-      "outputSha256": "d710467ef98f7889c50bc17c76378ca77bbea098d25174849d1ffbfdf2cf481e",
-      "adaptations": "Drain the last inspector dispatch gate before isolate entry; use engine ETW stack-walking flags; replace rejected code caches after recompilation; continue exception handler search after tracing; keep the platform out of static destruction; own host proxies and lifetime trackers, queue collected trackers for capture release outside GC, and keep proxy shells alive during teardown; optimize JSI call/property/value hotpaths with unified handle base, zero-clone valueReferenceInternal, small-buffer argv, O(1) tagged isHostObject, ETW-gated function naming, and RAII call depth; fix bigintToString multi-word buffer overflow and division bugs, clonePropNameID Symbol handling, callAsConstructor error leak, and bounds/TryCatch checks."
+      "outputSha256": "58c06d730188202f1ee8cf1b5bc2f4860f5df9eb4594d4775a130f9f87b6b99b",
+      "adaptations": "Drain the last inspector dispatch gate before isolate entry; use engine ETW stack-walking flags; replace rejected code caches after recompilation; continue exception handler search after tracing; keep the platform out of static destruction; own host proxies and lifetime trackers, queue collected trackers for capture release outside GC, and keep proxy shells alive during teardown; optimize JSI call/property/value hotpaths with unified handle base, zero-clone valueReferenceInternal, small-buffer argv, O(1) tagged isHostObject, ETW-gated function naming, and RAII call depth; fix bigintToString multi-word buffer overflow and division bugs, clonePropNameID Symbol handling, callAsConstructor error leak, and bounds/TryCatch checks; under WINAPI_FAMILY_APP query GetProcessMitigationPolicy directly and probe VirtualProtectFromApp(RWX) to fall back to --jitless when codeGeneration capability is absent."
     },
     {
       "path": "src/legacy/V8JsiRuntime_impl.h",

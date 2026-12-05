@@ -125,3 +125,37 @@ test("package version details follow the vendored V8 major and minor", () => {
     assert.throws(() => legacyVersionDetails(header), /Missing V8_/);
   }
 });
+
+test("UWP six-cell aggregation and payload checks isolate lib/uwp from lib/win32", () => {
+  const root = fs.mkdtempSync(path.join(tmpdir(), "legacy-package-uwp-"));
+  try {
+    const inputs = cells.map((cell, index) => {
+      const dir = path.join(root, String(index));
+      for (const file of expectedLegacyFiles([cell], "uwp")) {
+        const dest = path.join(dir, file);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, file);
+      }
+      return dir;
+    });
+    const output = path.join(root, "merged-uwp");
+    aggregateLegacy(inputs, output, "uwp");
+    for (const file of expectedLegacyFiles(cells, "uwp")) {
+      assert.equal(fs.readFileSync(path.join(output, file), "utf8"), file);
+    }
+    assert.equal(legacyCells(expectedLegacyFiles(cells, "uwp"), false, "uwp").length, 6);
+    assert.deepEqual(
+      legacyCells(["lib/uwp/Release/x64/v8jsi.dll", "lib/uwp/Release/x64/v8jsi.dll.lib"], true, "uwp"),
+      ["Release/x64"],
+    );
+    for (const forbidden of [
+      "lib/win32/Release/x64/v8jsi.dll",
+      "build/native/ReactNative.V8Jsi.Windows.targets",
+      "v8jsi.dll.pdb",
+      "v8jsi2.dll",
+    ]) {
+      assert.throws(() => legacyCells([...expectedLegacyFiles(cells, "uwp"), forbidden], false, "uwp"), /forbidden/);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+

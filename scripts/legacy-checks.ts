@@ -78,7 +78,9 @@ export function checkArchiveCfg(archive: Buffer | ArchiveSource, allowedAssemble
   return count;
 }
 
-export function checkPeFlags(pe: Buffer, highEntropy: boolean): void {
+export type LegacyAppPlatform = "win32" | "uwp";
+
+export function checkPeFlags(pe: Buffer, highEntropy: boolean, appPlatform: LegacyAppPlatform = "win32"): void {
   if (pe.length < 64 || pe.toString("ascii", 0, 2) !== "MZ") throw new Error("Invalid PE header");
   const offset = pe.readUInt32LE(60);
   if (offset + 96 > pe.length || pe.toString("ascii", offset, offset + 4) !== "PE\0\0") {
@@ -88,8 +90,12 @@ export function checkPeFlags(pe: Buffer, highEntropy: boolean): void {
   if (![0x10b, 0x20b].includes(pe.readUInt16LE(optional))) throw new Error("Invalid PE optional header");
   const flags = pe.readUInt16LE(optional + 70);
   for (const [name, bit] of [["CFG", 0x4000], ["DYNAMICBASE", 0x40], ["NX", 0x100],
-                            ...(highEntropy ? [["HIGHENTROPYVA", 0x20]] : [])] as Array<[string, number]>) {
+                            ...(highEntropy ? [["HIGHENTROPYVA", 0x20]] : []),
+                            ...(appPlatform === "uwp" ? [["APPCONTAINER", 0x1000]] : [])] as Array<[string, number]>) {
     if (!(flags & bit)) throw new Error(`PE is missing ${name}`);
+  }
+  if (appPlatform === "win32" && (flags & 0x1000)) {
+    throw new Error("PE unexpectedly has APPCONTAINER");
   }
 }
 
@@ -207,16 +213,49 @@ export function legacyCetArtifacts(platform: string): ReadonlyArray<readonly [st
   return platform === "x64" ? [["v8jsi.dll", true], ["cetrun_legacy.exe", true], ["node_lite_legacy.exe", false]] : [];
 }
 
-export function checkLegacyHardeningProject(project: string): void {
+export function checkLegacyHardeningProject(project: string, appPlatform: LegacyAppPlatform = "win32"): void {
   const groups = [...project.matchAll(/<ItemDefinitionGroup\b([^>]*)>([\s\S]*?)<\/ItemDefinitionGroup>/g)]
     .filter(group => group[2].includes("<ClCompile>"));
   if (groups.length !== 2) throw new Error("Missing legacy compiler configurations");
   for (const group of groups) {
-    const runtime = group[1].includes("Debug|") ? "MultiThreadedDebug" : "MultiThreaded";
-    for (const requirement of ["/ZH:SHA_256", "<BufferSecurityCheck>true</BufferSecurityCheck>",
-                               `<RuntimeLibrary>${runtime}</RuntimeLibrary>`]) {
+    const isDebug = group[1].includes("Debug|");
+    const runtime = appPlatform === "uwp"
+      ? (isDebug ? "MultiThreadedDebugDLL" : "MultiThreadedDLL")
+      : (isDebug ? "MultiThreadedDebug" : "MultiThreaded");
+    const requirements = ["/ZH:SHA_256", "<BufferSecurityCheck>true</BufferSecurityCheck>",
+      `<RuntimeLibrary>${runtime}</RuntimeLibrary>`,
+      ...(appPlatform === "uwp" ? ["/APPCONTAINER"] : [])];
+    for (const requirement of requirements) {
       if (!group[2].includes(requirement)) throw new Error(`Legacy compiler hardening missing: ${requirement}`);
     }
+    if (appPlatform === "win32" && group[2].includes("/APPCONTAINER")) {
+      throw new Error("Win32 legacy project unexpectedly sets /APPCONTAINER");
+    }
+  }
+}
+
+export function checkUwpImports(dependents: readonly string[], configuration: string): void {
+  if (!dependents.length) throw new Error("UWP import list is empty");
+  const isDebug = configuration.toLowerCase() === "debug";
+  const d = isDebug ? "d" : "";
+  const allowedPatterns = [
+    /^api-ms-win-[a-z0-9_-]+\.dll$/i,
+    new RegExp(`^vcruntime140(?:${d}(?:_threads)?|_1${d})_app\\.dll$`, "i"),
+    new RegExp(`^msvcp140${d}(?:_\\d+|_atomic_wait|_codecvt_ids)?_app\\.dll$`, "i"),
+    new RegExp(`^concrt140${d}_app\\.dll$`, "i"),
+    new RegExp(`^ucrtbase${d}\\.dll$`, "i"),
+    /^ws2_32\.dll$/i,
+    /^bcrypt\.dll$/i,
+  ];
+  const forbidden = dependents.filter(dll => !allowedPatterns.some(pattern => pattern.test(dll)));
+  if (forbidden.length) {
+    throw new Error(`UWP forbidden desktop import(s): ${forbidden.join(", ")}`);
+  }
+  const hasUcrt = dependents.some(dll => (isDebug ? /^ucrtbased\.dll$/i : /^api-ms-win-crt-|^ucrtbase\.dll$/i).test(dll));
+  const hasVcRuntime = dependents.some(dll => new RegExp(`^vcruntime140${d}_app\\.dll$`, "i").test(dll));
+  const hasMsvcp = dependents.some(dll => new RegExp(`^msvcp140${d}_app\\.dll$`, "i").test(dll));
+  if (!hasUcrt || !hasVcRuntime || !hasMsvcp) {
+    throw new Error(`UWP Store CRT import mismatch (${configuration}): ${dependents.join(", ")}`);
   }
 }
 

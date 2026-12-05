@@ -15,7 +15,9 @@
 #endif
 
 #include <windows.h>
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 #include <dbghelp.h>
+#endif
 #include <stddef.h>
 
 #include <iostream>
@@ -28,6 +30,26 @@
 namespace v8 {
 namespace base {
 namespace debug {
+
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+
+bool EnableInProcessStackDumping() { return false; }
+
+void DisableSignalStackDump() {}
+
+StackTrace::StackTrace() : count_(0) {}
+
+StackTrace::StackTrace(EXCEPTION_POINTERS*) : count_(0) {}
+
+StackTrace::StackTrace(const CONTEXT*) : count_(0) {}
+
+void StackTrace::InitTrace(const CONTEXT*) { count_ = 0; }
+
+void StackTrace::Print() const {}
+
+void StackTrace::OutputToStream(std::ostream*) const {}
+
+#else  // WINAPI_PARTITION_DESKTOP
 
 namespace {
 
@@ -243,6 +265,8 @@ void StackTrace::OutputToStream(std::ostream* os) const {
     OutputTraceToStream(trace_, count_, os);
   }
 }
+
+#endif  // WINAPI_PARTITION_DESKTOP
 
 }  // namespace debug
 }  // namespace base

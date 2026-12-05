@@ -579,8 +579,13 @@ static void *DoAllocWithArena(size_t request, LowLevelAlloc::Arena *arena) {
       size_t new_pages_size = RoundUp(req_rnd, arena->pagesize * 16);
       void *new_pages;
 #ifdef _WIN32
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+      new_pages = VirtualAllocFromApp(nullptr, new_pages_size,
+                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
       new_pages = VirtualAlloc(nullptr, new_pages_size,
                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#endif
       ABSL_RAW_CHECK(new_pages != nullptr, "VirtualAlloc failed");
 #else
 #ifndef ABSL_LOW_LEVEL_ALLOC_ASYNC_SIGNAL_SAFE_MISSING

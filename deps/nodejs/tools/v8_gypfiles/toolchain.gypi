@@ -45,6 +45,7 @@
     'v8_target_arch%': '<(target_arch)',
     'v8_host_byteorder%': '<!("<(python)" -c "import sys; print(sys.byteorder)")',
     'force_dynamic_crt%': 0,
+    'build_v8jsi_uwp%': 0,
 
     # Enable control-flow integrity features, such as pointer authentication
     # for ARM64.
@@ -106,6 +107,11 @@
   'target_defaults': {
     'cflags!': ['-Wall', '-Wextra'],
     'conditions': [
+      ['OS=="win" and build_v8jsi_uwp==1', {
+        'defines': [
+          'WINAPI_FAMILY=WINAPI_FAMILY_APP',
+        ],
+      }],
       ['clang==0 and OS!="win"', {
         'cflags': [
           # In deps/v8/BUILD.gn: if (!is_clang && !is_win) { cflags += [...] }

@@ -69,8 +69,13 @@ void* InitializePoisonedPointerInternal() {
                     -1, 0);
   if (data == MAP_FAILED) return GetBadPointerInternal();
 #elif defined(_WIN32)
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  data = VirtualAllocFromApp(nullptr, block_size, MEM_RESERVE | MEM_COMMIT,
+                             PAGE_NOACCESS);
+#else
   data = VirtualAlloc(nullptr, block_size, MEM_RESERVE | MEM_COMMIT,
                       PAGE_NOACCESS);
+#endif
   if (data == nullptr) return GetBadPointerInternal();
 #else
   return GetBadPointerInternal();

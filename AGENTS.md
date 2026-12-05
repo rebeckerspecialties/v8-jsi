@@ -40,15 +40,27 @@ node scripts\build.ts --platform x64 --configuration release   # or: debug
 ```
 
 The legacy C++ JSI build uses `scripts/legacy-build.ts`, which passes the
-`v8jsilegacy` token and `cfg` to `vcbuild.bat`. It supports x64, x86, and arm64,
-with release or debug configuration:
+`v8jsilegacy` (or `v8jsiuwp` for `--app-platform uwp`) token and `cfg` to
+`vcbuild.bat`. It supports x64, x86, and arm64, with release or debug
+configuration:
 ```powershell
 node scripts\legacy-build.ts --platform x64 --configuration release
 node scripts\legacy-build.ts --platform x64 --configuration release --no-build --test --check --stage out\legacy\stage\x64-release
+node scripts\legacy-build.ts --platform x64 --configuration release --app-platform uwp
+node scripts\legacy-build.ts --platform x64 --configuration release --app-platform uwp --no-build --test --check --stage out\legacy\stage\uwp-x64-release
 ```
+`--app-platform uwp` builds `ReactNative.V8Jsi.Windows.UWP` (`v8jsi.dll` with
+`WINAPI_FAMILY_APP`, `WindowsApp.lib`, dynamic Store CRT `/MD`/`/MDd`, and
+`/APPCONTAINER`). At runtime, UWP `v8jsi.dll` uses full V8 JIT via `*FromApp`
+memory APIs when the AppContainer has the `codeGeneration` capability and
+automatically falls back to `--jitless` when it does not.
+`tests/legacy-acceptance/run-uwp-smoke.ps1` verifies both AppContainer modes
+against a staged UWP payload.
+
 `--stage <dir>` requires `--no-build`; staging keeps PDBs separate from the
-package payload. `ReactNative.V8Jsi.Windows` is released only to the internal
-ms/react-native-public and office/office feeds, not nuget.org.
+package payload. `ReactNative.V8Jsi.Windows` and `ReactNative.V8Jsi.Windows.UWP`
+are released only to the internal ms/react-native-public and office/office feeds,
+not nuget.org.
 
 The legacy build shares `deps/nodejs/out/<Config>` with the other builds but
 uses a different engine configuration. After switching, build again until

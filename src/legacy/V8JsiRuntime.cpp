@@ -42,8 +42,14 @@ struct ContextEmbedderIndex {
 #ifdef V8JSI_CET_STARTUP_CHECK
 namespace {
 // Mirrors V8's UserShadowStackEnabled() in base/platform/platform-win32.cc.
-// Resolve both queries dynamically: our sources target an older _WIN32_WINNT.
+// Resolve both queries dynamically on desktop: our sources target an older _WIN32_WINNT.
 bool UserShadowStackEnabled() {
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY policy{};
+  return ::GetProcessMitigationPolicy(
+             GetCurrentProcess(), ProcessUserShadowStackPolicy, &policy, sizeof(policy)) &&
+      policy.EnableUserShadowStack;
+#else
   using QueryCet = BOOL(WINAPI*)(DWORD);
   using QueryPolicy = BOOL(WINAPI*)(HANDLE, PROCESS_MITIGATION_POLICY, PVOID, SIZE_T);
   const auto kernel = GetModuleHandleW(L"kernel32.dll");
@@ -56,6 +62,28 @@ bool UserShadowStackEnabled() {
   PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY policy{};
   return query(GetCurrentProcess(), ProcessUserShadowStackPolicy, &policy, sizeof(policy)) &&
       policy.EnableUserShadowStack;
+#endif
+}
+} // namespace
+#endif
+
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+namespace {
+// UWP AppContainer processes without the codeGeneration capability deny
+// executable page promotion via VirtualProtectFromApp. Probe once before V8
+// initializes so apps without codeGeneration gracefully run in --jitless mode
+// instead of failing code-range allocation, while apps with codeGeneration get
+// full JIT parity with Win32.
+bool CanGenerateDynamicCodeInApp() {
+  void *probe = ::VirtualAllocFromApp(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  if (!probe) {
+    return false;
+  }
+  ULONG old_protect = 0;
+  const bool can_exec =
+      ::VirtualProtectFromApp(probe, 4096, PAGE_EXECUTE_READWRITE, &old_protect) != FALSE;
+  ::VirtualFree(probe, 0, MEM_RELEASE);
+  return can_exec;
 }
 } // namespace
 #endif
@@ -68,6 +96,10 @@ void V8PlatformHolder::applyProcessFlagDefaults() {
 #ifdef V8JSI_CET_STARTUP_CHECK
   if (!UserShadowStackEnabled())
     v8::V8::SetFlagsFromString("--no-cet-compatible");
+#endif
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  if (!CanGenerateDynamicCodeInApp())
+    v8::V8::SetFlagsFromString("--jitless");
 #endif
 }
 
