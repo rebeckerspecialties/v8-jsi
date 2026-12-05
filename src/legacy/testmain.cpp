@@ -635,6 +635,261 @@ TEST(LegacyInstrumentation, EtwEnabledRuntimePreservesMicrotasksAndExceptions) {
   EXPECT_EQ(runtime->evaluateJavaScript(std::make_shared<StringBuffer>("gc(); 42"), "etw-gc.js").getNumber(), 42);
 }
 
+TEST(LegacyHotpath, BigIntToStringMultiWordAndRadices) {
+  v8runtime::V8RuntimeArgs args;
+  auto runtime = v8runtime::makeV8Runtime(std::move(args));
+  Runtime &rt = *runtime;
+
+  const char *exprs[] = {
+      "0n",
+      "1n",
+      "-1n",
+      "9223372036854775807n",
+      "-9223372036854775808n",
+      "18446744073709551615n",
+      "18446744073709551616n",
+      "-18446744073709551616n",
+      "(1n << 128n) + 1234567890123456789n",
+      "-((1n << 192n) - 1n)",
+      "(1n << 512n) + (1n << 257n) + 98765432109876543210987654321n",
+      "-((1n << 1024n) + (1n << 600n) + 42n)",
+  };
+  const int radices[] = {2, 8, 10, 16, 36};
+
+  for (const char *expr : exprs) {
+    SCOPED_TRACE(expr);
+    Value v = rt.evaluateJavaScript(std::make_shared<StringBuffer>(expr), "bigint.js");
+    ASSERT_TRUE(v.isBigInt());
+    BigInt bi = v.getBigInt(rt);
+    for (int radix : radices) {
+      SCOPED_TRACE(radix);
+      std::string jsExpr = std::string("(") + expr + ").toString(" + std::to_string(radix) + ")";
+      std::string expected =
+          rt.evaluateJavaScript(std::make_shared<StringBuffer>(jsExpr), "bigint-str.js").getString(rt).utf8(rt);
+      std::string actual = bi.toString(rt, radix).utf8(rt);
+      EXPECT_EQ(actual, expected);
+    }
+  }
+
+  BigInt zero = BigInt::fromInt64(rt, 0);
+  EXPECT_THROW(zero.toString(rt, 1), JSIException);
+  EXPECT_THROW(zero.toString(rt, 37), JSIException);
+}
+
+TEST(LegacyHotpath, HostFunctionStackAndHeapArgsAndLocalPromotion) {
+  v8runtime::V8RuntimeArgs args;
+  args.flags.enableGCApi = true;
+  auto runtime = v8runtime::makeV8Runtime(std::move(args));
+  Runtime &rt = *runtime;
+
+  std::vector<Value> savedValues;
+  Function jsEcho = rt.evaluateJavaScript(
+                          std::make_shared<StringBuffer>(
+                              "(function() { return arguments.length > 0 ? arguments[arguments.length - 1] : null; })"),
+                          "echo.js")
+                        .getObject(rt)
+                        .getFunction(rt);
+
+  Function hostFn = Function::createFromHostFunction(
+      rt,
+      PropNameID::forAscii(rt, "hostHot"),
+      0,
+      [&](Runtime &r, const Value &thisVal, const Value *argv, size_t count) -> Value {
+        if (count > 0) {
+          savedValues.emplace_back(r, thisVal);
+          savedValues.emplace_back(r, argv[0]);
+          savedValues.emplace_back(r, argv[count - 1]);
+        }
+        // Forward local stack-backed arguments directly back into JS without cloning.
+        return jsEcho.callWithThis(r, thisVal.isObject() ? thisVal.getObject(r) : r.global(), argv, count);
+      });
+  rt.global().setProperty(rt, "hostHot", std::move(hostFn));
+
+  for (size_t n : {0u, 1u, 8u, 9u, 64u, 256u}) {
+    SCOPED_TRACE(n);
+    std::string script =
+        "(function(n) { var a = []; for (var i = 0; i < n; ++i) { "
+        "a.push(i % 5 === 0 ? {k: i} : i % 5 === 1 ? ('s' + i) : i % 5 === 2 ? BigInt(i) : i % 5 === 3 ? Symbol('y' + i) : i); } "
+        "return hostHot.apply({tag: n}, a); })(" +
+        std::to_string(n) + ")";
+    Value res = rt.evaluateJavaScript(std::make_shared<StringBuffer>(script), "call-args.js");
+    if (n == 0) {
+      EXPECT_TRUE(res.isNull());
+    } else if ((n - 1) % 5 == 0) {
+      EXPECT_EQ(res.getObject(rt).getProperty(rt, "k").getNumber(), static_cast<double>(n - 1));
+    } else if ((n - 1) % 5 == 4) {
+      EXPECT_EQ(res.getNumber(), static_cast<double>(n - 1));
+    }
+  }
+
+  // Saved clones must survive GC after callbacks returned.
+  rt.evaluateJavaScript(std::make_shared<StringBuffer>("gc();"), "gc.js");
+  ASSERT_FALSE(savedValues.empty());
+  EXPECT_TRUE(savedValues[0].isObject());
+  EXPECT_EQ(savedValues[0].getObject(rt).getProperty(rt, "tag").getNumber(), 1);
+  EXPECT_EQ(savedValues[1].getObject(rt).getProperty(rt, "k").getNumber(), 0);
+}
+
+TEST(LegacyHotpath, DeepNestedCallsAndConstructorExceptions) {
+  v8runtime::V8RuntimeArgs args;
+  auto runtime = v8runtime::makeV8Runtime(std::move(args));
+  Runtime &rt = *runtime;
+
+  Function stepJs = rt.evaluateJavaScript(
+                          std::make_shared<StringBuffer>(
+                              "(function step(n) { return n <= 0 ? 0 : 1 + bounce(n - 1); })"),
+                          "deep.js")
+                        .getObject(rt)
+                        .getFunction(rt);
+  Function bounce = Function::createFromHostFunction(
+      rt,
+      PropNameID::forAscii(rt, "bounce"),
+      1,
+      [&](Runtime &r, const Value &, const Value *argv, size_t count) -> Value {
+        if (count == 0) return Value(0);
+        return stepJs.call(r, argv[0]);
+      });
+  rt.global().setProperty(rt, "bounce", std::move(bounce));
+
+  // Exceeds old uint8_t callCookie wraparound at 256 on 64-bit Release; stay
+  // within V8's stack limit for unoptimized Debug frames and 32-bit IA32
+  // (V8_DEFAULT_STACK_SIZE_KB = 472 KB vs 984 KB on 64-bit).
+#if defined(_DEBUG) || defined(_M_IX86)
+  constexpr int kNestedDepth = 64;
+#else
+  constexpr int kNestedDepth = 280;
+#endif
+  EXPECT_EQ(stepJs.call(rt, Value(kNestedDepth)).getNumber(), kNestedDepth);
+  // Stack overflow across JS <-> HostFunction must throw JSError cleanly without aborting.
+  EXPECT_THROW(stepJs.call(rt, Value(2000)), JSError);
+  // Runtime remains healthy after stack overflow recovery.
+  EXPECT_EQ(stepJs.call(rt, Value(8)).getNumber(), 8);
+
+  Function throwingCtor = rt.evaluateJavaScript(
+                                std::make_shared<StringBuffer>("(function BadCtor() { throw new Error('boom'); })"),
+                                "ctor.js")
+                              .getObject(rt)
+                              .getFunction(rt);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_THROW(throwingCtor.callAsConstructor(rt), JSError);
+  }
+  Function arrowNotCtor = rt.evaluateJavaScript(std::make_shared<StringBuffer>("(() => 1)"), "arrow.js")
+                              .getObject(rt)
+                              .getFunction(rt);
+  EXPECT_THROW(arrowNotCtor.callAsConstructor(rt), JSError);
+
+  // Clobbering globalThis.Error must not crash ReportException with non-Object JSError::value().
+  rt.evaluateJavaScript(std::make_shared<StringBuffer>("globalThis.Error = null;"), "clobber-error.js");
+  EXPECT_THROW(rt.evaluateJavaScript(std::make_shared<StringBuffer>("throw 'raw';"), "raw-throw.js"), JSError);
+}
+
+TEST(LegacyHotpath, HostObjectO1CheckIndexedNamedSymbolAndThrowingGetters) {
+  v8runtime::V8RuntimeArgs args;
+  auto runtime = v8runtime::makeV8Runtime(std::move(args));
+  Runtime &rt = *runtime;
+
+  class TestHostObj final : public HostObject {
+   public:
+    std::vector<PropNameID> seenNames;
+    Value get(Runtime &r, const PropNameID &name) override {
+      seenNames.emplace_back(r, name); // exercises clonePropNameID on both String and Symbol
+      std::string key = name.utf8(r);
+      if (key == "throwErr") {
+        throw std::runtime_error("host get error");
+      }
+      if (key == "42") {
+        return Value(420);
+      }
+      return String::createFromUtf8(r, "v:" + key);
+    }
+    void set(Runtime &r, const PropNameID &name, const Value &val) override {
+      seenNames.emplace_back(r, name);
+      if (name.utf8(r) == "badSet") {
+        throw JSError(r, "host set error");
+      }
+      lastSet_ = val.isNumber() ? val.getNumber() : -1;
+    }
+    std::vector<PropNameID> getPropertyNames(Runtime &r) override {
+      std::vector<PropNameID> out;
+      out.push_back(PropNameID::forAscii(r, "alpha"));
+      out.push_back(PropNameID::forAscii(r, "42"));
+      return out;
+    }
+    double lastSet_{0};
+  };
+
+  auto hostObjImpl = std::make_shared<TestHostObj>();
+  Object hostObj = Object::createFromHostObject(rt, hostObjImpl);
+  rt.global().setProperty(rt, "ho", hostObj);
+
+  EXPECT_TRUE(hostObj.isHostObject(rt));
+  EXPECT_EQ(rt.evaluateJavaScript(std::make_shared<StringBuffer>("ho.alpha"), "ho1.js").getString(rt).utf8(rt),
+            "v:alpha");
+  EXPECT_EQ(rt.evaluateJavaScript(std::make_shared<StringBuffer>("ho[42]"), "ho2.js").getNumber(), 420);
+  rt.evaluateJavaScript(std::make_shared<StringBuffer>("ho[7] = 99;"), "ho3.js");
+  EXPECT_EQ(hostObjImpl->lastSet_, 99);
+
+  // Symbol property access & clonePropNameID on Symbol PropNameID
+  Symbol unnamedSym = rt.evaluateJavaScript(std::make_shared<StringBuffer>("Symbol()"), "sym0.js").getSymbol(rt);
+  EXPECT_EQ(unnamedSym.toString(rt), "Symbol()");
+  Symbol namedSym = rt.evaluateJavaScript(std::make_shared<StringBuffer>("Symbol('skey')"), "sym1.js").getSymbol(rt);
+  PropNameID symProp = PropNameID::forSymbol(rt, namedSym);
+  PropNameID symPropClone(rt, symProp);
+  EXPECT_TRUE(PropNameID::compare(rt, symProp, symPropClone));
+  EXPECT_EQ(hostObj.getProperty(rt, symPropClone).getString(rt).utf8(rt), "v:skey");
+
+  // Throwing getter on plain JS object / array throws JSError instead of aborting.
+  Object getterObj = rt.evaluateJavaScript(
+                           std::make_shared<StringBuffer>(
+                               "({ get fail() { throw new Error('getter boom'); } })"),
+                           "getter.js")
+                         .getObject(rt);
+  EXPECT_THROW(getterObj.getProperty(rt, "fail"), JSError);
+  EXPECT_THROW(getterObj.getProperty(rt, PropNameID::forAscii(rt, "fail")), JSError);
+
+  // O(1) isHostObject with many host objects + null prototype + non-host objects
+  std::vector<Object> many;
+  for (int i = 0; i < 256; ++i) {
+    many.push_back(Object::createFromHostObject(rt, hostObjImpl));
+  }
+  for (const auto &o : many) {
+    EXPECT_TRUE(o.isHostObject(rt));
+  }
+  rt.evaluateJavaScript(std::make_shared<StringBuffer>("Object.setPrototypeOf(ho, null);"), "nullproto.js");
+  EXPECT_TRUE(hostObj.isHostObject(rt));
+  EXPECT_FALSE(Object(rt).isHostObject(rt));
+  Object child = rt.evaluateJavaScript(std::make_shared<StringBuffer>("Object.create(ho)"), "child.js").getObject(rt);
+  EXPECT_FALSE(child.isHostObject(rt));
+}
+
+TEST(LegacyHotpath, MultiRuntimeSameThreadCrossContextAndLoopBound) {
+  auto rt1 = v8runtime::makeV8Runtime(v8runtime::V8RuntimeArgs{});
+  auto rt2 = v8runtime::makeV8Runtime(v8runtime::V8RuntimeArgs{});
+
+  rt1->global().setProperty(*rt1, "id", 1);
+  rt2->global().setProperty(*rt2, "id", 2);
+
+  Function readBoth = Function::createFromHostFunction(
+      *rt1,
+      PropNameID::forAscii(*rt1, "readBoth"),
+      0,
+      [&](Runtime &r1, const Value &, const Value *, size_t) -> Value {
+        double a = r1.global().getProperty(r1, "id").getNumber();
+        double b = rt2->global().getProperty(*rt2, "id").getNumber();
+        // Tight loop inside HostFunction verifies HandleScope does not accumulate unbounded Locals.
+        PropNameID key = PropNameID::forAscii(r1, "id");
+        double sum = 0;
+        for (int i = 0; i < 20000; ++i) {
+          sum += r1.global().getProperty(r1, key).getNumber();
+        }
+        return Value(a * 10 + b + (sum == 20000 ? 100 : 0));
+      });
+  rt1->global().setProperty(*rt1, "readBoth", std::move(readBoth));
+
+  EXPECT_EQ(rt1->evaluateJavaScript(std::make_shared<StringBuffer>("readBoth()"), "cross.js").getNumber(), 112);
+  EXPECT_EQ(rt2->global().getProperty(*rt2, "id").getNumber(), 2);
+}
+
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
