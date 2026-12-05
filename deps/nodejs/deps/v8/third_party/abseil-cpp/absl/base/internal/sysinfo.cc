@@ -90,6 +90,11 @@ DWORD Win32CountSetBits(ULONG_PTR bitMask) {
 // 0 if the number of processors is not available or can not be computed.
 // https://docs.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformation
 int Win32NumCPUs() {
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  SYSTEM_INFO si = {};
+  GetNativeSystemInfo(&si);
+  return static_cast<int>(si.dwNumberOfProcessors);
+#else
 #pragma comment(lib, "kernel32.lib")
   using Info = SYSTEM_LOGICAL_PROCESSOR_INFORMATION;
 
@@ -131,6 +136,7 @@ int Win32NumCPUs() {
   }
   free(info);
   return static_cast<int>(logicalProcessorCount);
+#endif
 }
 
 #endif

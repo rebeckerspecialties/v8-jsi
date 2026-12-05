@@ -691,6 +691,30 @@ export function dumpbinExportNames(filePath: string): string[] {
   return names;
 }
 
+export function dumpbinDependentDlls(filePath: string): string[] {
+  const dumpbin = findDumpbin();
+  const out = execSync(`"${dumpbin}" /DEPENDENTS "${filePath}"`, {
+    encoding: "utf-8",
+  });
+  const dlls: string[] = [];
+  let inDeps = false;
+  for (const raw of out.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (/^Image has the following(?: delay load)? dependencies:/i.test(line)) {
+      inDeps = true;
+      continue;
+    }
+    if (/^Summary$/i.test(line)) {
+      inDeps = false;
+      continue;
+    }
+    if (inDeps && /^[A-Za-z0-9._-]+\.dll$/i.test(line)) {
+      dlls.push(line);
+    }
+  }
+  return dlls;
+}
+
 // The CRT-related lines from a PE's `dumpbin /DEPENDENTS`. Hybrid CRT means the
 // only shared runtime is the UCRT (api-ms-win-crt-* / ucrtbase.dll); a violation
 // is any vcruntime140 / msvcp140 import (App-CRT must be statically private).

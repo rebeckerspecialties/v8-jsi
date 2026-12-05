@@ -6,14 +6,45 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { repoRoot, dumpbinExportNames, findDumpbin } from "./build-common.ts";
 import { checkSourceLink, findPdbUtil } from "./source-link-check.ts";
-import { checkLegacyExports, checkLegacySources, normalizedHash, checkLegacyIdentity } from "./legacy-checks.ts";
+import { checkLegacyExports, checkLegacySources, normalizedHash, checkLegacyIdentity, checkPeFlags, type LegacyAppPlatform } from "./legacy-checks.ts";
 
 const configurations = ["Release", "Debug"];
 const platforms = ["x64", "x86", "arm64"];
 const contractDir = path.join(repoRoot, "src/legacy");
 const exports = JSON.parse(fs.readFileSync(path.join(contractDir, "exports.json"), "utf8"));
 
-export function stageLegacy(output: string, destination: string, platform: string, configuration: string): void {
+interface LegacyPackageSpec {
+  id: string;
+  libDir: string;
+  targets: string;
+  nuspec: string;
+  forbidden: RegExp;
+}
+
+function legacyPackageSpec(appPlatform: LegacyAppPlatform = "win32"): LegacyPackageSpec {
+  if (appPlatform === "uwp") {
+    return {
+      id: "ReactNative.V8Jsi.Windows.UWP",
+      libDir: "lib/uwp",
+      targets: "ReactNative.V8Jsi.Windows.UWP.targets",
+      nuspec: "ReactNative.V8Jsi.Windows.UWP.nuspec",
+      forbidden: /(?:\.pdb$|args\.gn$|probe|sandbox|v8jsi2|winrt|lib\/win32\/|ReactNative\.V8Jsi\.Windows\.targets$)/i,
+    };
+  }
+  return {
+    id: "ReactNative.V8Jsi.Windows",
+    libDir: "lib/win32",
+    targets: "ReactNative.V8Jsi.Windows.targets",
+    nuspec: "ReactNative.V8Jsi.Windows.nuspec",
+    forbidden: /(?:\.pdb$|args\.gn$|probe|sandbox|v8jsi2|winrt|uwp)/i,
+  };
+}
+
+export function stageLegacy(
+  output: string, destination: string, platform: string, configuration: string,
+  appPlatform: LegacyAppPlatform = "win32",
+): void {
+  const spec = legacyPackageSpec(appPlatform);
   checkLegacySources(repoRoot);
   const dll = path.join(output, "v8jsi.dll");
   const bytes = fs.readFileSync(dll);
@@ -21,12 +52,13 @@ export function stageLegacy(output: string, destination: string, platform: strin
   if (machine !== ({ x86: 0x14c, x64: 0x8664, arm64: 0xaa64 } as Record<string, number>)[platform]) {
     throw new Error("Staged DLL architecture mismatch");
   }
+  checkPeFlags(bytes, platform !== "x86", appPlatform);
   const version = JSON.parse(fs.readFileSync(path.join(repoRoot, "config.json"), "utf8")).version;
   checkLegacyDllIdentity(dll, version);
   checkLegacySymbols(output);
   checkLegacyExports(dumpbinExportNames(path.join(output, "v8jsi.dll")), exports, platform);
   if (fs.existsSync(destination) && fs.readdirSync(destination).length) throw new Error("Stage directory must be empty");
-  const cell = path.join(destination, "lib/win32", configuration, platform);
+  const cell = path.join(destination, spec.libDir, configuration, platform);
   fs.mkdirSync(cell, { recursive: true });
   for (const file of ["v8jsi.dll", "v8jsi.dll.lib"]) fs.copyFileSync(path.join(output, file), path.join(cell, file));
   const symbols = path.join(path.dirname(destination), "symbols", `${platform}-${configuration}`);
@@ -40,21 +72,24 @@ export function stageLegacy(output: string, destination: string, platform: strin
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, file.path), dest);
   }
-  fs.copyFileSync(path.join(repoRoot, "ReactNative.V8Jsi.Windows.targets"), path.join(destination, "build/native/ReactNative.V8Jsi.Windows.targets"));
+  fs.copyFileSync(path.join(repoRoot, spec.targets), path.join(destination, "build/native", spec.targets));
   fs.mkdirSync(path.join(destination, "license"), { recursive: true });
   for (const file of ["LICENSE.jsi.md", "LICENSE.napi.md", "LICENSE.v8.md"]) {
     fs.copyFileSync(path.join(repoRoot, file), path.join(destination, "license", file));
   }
-  console.log(`Staged ${platform} ${configuration}; symbols are separate from the package payload`);
+  console.log(`Staged ${appPlatform} ${platform} ${configuration}; symbols are separate from the package payload`);
 }
 
-export function legacyCells(files: readonly string[], diagnostic: boolean): string[] {
-  if (files.some(file => /(?:\.pdb$|args\.gn$|probe|sandbox|v8jsi2|winrt|uwp)/i.test(file))) {
+export function legacyCells(
+  files: readonly string[], diagnostic: boolean, appPlatform: LegacyAppPlatform = "win32",
+): string[] {
+  const spec = legacyPackageSpec(appPlatform);
+  if (files.some(file => spec.forbidden.test(file))) {
     throw new Error("Legacy package contains a forbidden payload");
   }
   const cells: string[] = [];
   for (const config of configurations) for (const platform of platforms) {
-    const prefix = `lib/win32/${config}/${platform}/`;
+    const prefix = `${spec.libDir}/${config}/${platform}/`;
     const entries = files.filter(file => file.startsWith(prefix));
     if (!entries.length) continue;
     if (entries.length !== 2 || !entries.includes(prefix + "v8jsi.dll") || !entries.includes(prefix + "v8jsi.dll.lib")) {
@@ -65,7 +100,7 @@ export function legacyCells(files: readonly string[], diagnostic: boolean): stri
   if ((!diagnostic && cells.length !== 6) || (diagnostic && cells.length !== 1 && cells.length !== 6)) {
     throw new Error("Production packaging requires six cells; a single cell requires --diagnostic-pack");
   }
-  const unexpected = files.filter(file => file.startsWith("lib/") && !cells.some(cell => file.startsWith(`lib/win32/${cell}/`)));
+  const unexpected = files.filter(file => file.startsWith("lib/") && !cells.some(cell => file.startsWith(`${spec.libDir}/${cell}/`)));
   if (unexpected.length) throw new Error(`Unexpected legacy cells: ${unexpected.join(", ")}`);
   return cells;
 }
@@ -79,20 +114,23 @@ export function legacyVersionDetails(header: string): string {
   return `V8 ${version.join(".")}`;
 }
 
-export function packLegacy(stage: string, output: string, diagnostic: boolean): void {
+export function packLegacy(
+  stage: string, output: string, diagnostic: boolean, appPlatform: LegacyAppPlatform = "win32",
+): void {
+  const spec = legacyPackageSpec(appPlatform);
   checkLegacySources(repoRoot);
   const files = stagedFiles(stage);
-  const selected = legacyCells(files, diagnostic);
-  checkLegacyFileList(files, expectedLegacyFiles(selected));
+  const selected = legacyCells(files, diagnostic, appPlatform);
+  checkLegacyFileList(files, expectedLegacyFiles(selected, appPlatform));
   const version = JSON.parse(fs.readFileSync(path.join(repoRoot, "config.json"), "utf8")).version;
   for (const cell of selected) {
-    const dll = path.join(stage, "lib/win32", cell, "v8jsi.dll");
+    const dll = path.join(stage, spec.libDir, cell, "v8jsi.dll");
     try { checkLegacyDllIdentity(dll, version); } catch (error) {
       throw new Error(`Legacy cell ${cell}: ${(error as Error).message}`, { cause: error });
     }
   }
   for (const cell of selected) {
-    checkLegacyExports(dumpbinExportNames(path.join(stage, "lib/win32", cell, "v8jsi.dll")), exports, cell.split("/")[1]);
+    checkLegacyExports(dumpbinExportNames(path.join(stage, spec.libDir, cell, "v8jsi.dll")), exports, cell.split("/")[1]);
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(contractDir, "sources.json"), "utf8"));
   for (const file of manifest.files) {
@@ -101,10 +139,10 @@ export function packLegacy(stage: string, output: string, diagnostic: boolean): 
       throw new Error(`Staged contract drift: ${file.packagePath}`);
     }
   }
-  if (normalizedHash(fs.readFileSync(path.join(stage, "build/native/ReactNative.V8Jsi.Windows.targets"))) !==
-      normalizedHash(fs.readFileSync(path.join(repoRoot, "ReactNative.V8Jsi.Windows.targets")))) throw new Error("Staged targets drift");
+  if (normalizedHash(fs.readFileSync(path.join(stage, "build/native", spec.targets))) !==
+      normalizedHash(fs.readFileSync(path.join(repoRoot, spec.targets)))) throw new Error("Staged targets drift");
   const revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
-  const nuspec = path.join(repoRoot, "ReactNative.V8Jsi.Windows.nuspec");
+  const nuspec = path.join(repoRoot, spec.nuspec);
   const repository = /<projectUrl>([^<]+)<\/projectUrl>/.exec(fs.readFileSync(nuspec, "utf8"))![1];
   const nuget = execFileSync("where.exe", ["nuget.exe"], { encoding: "utf8" }).trim().split(/\r?\n/)[0];
   fs.mkdirSync(output, { recursive: true });
@@ -112,10 +150,10 @@ export function packLegacy(stage: string, output: string, diagnostic: boolean): 
   const properties = `nugetroot=${path.resolve(stage)};Version=${version};VersionDetails=${versionDetails};RepoUri=${repository};CommitId=${revision}`;
   execFileSync(nuget, ["pack", nuspec, "-Properties", properties, "-OutputDirectory", output,
     "-NoPackageAnalysis", "-NonInteractive"], { stdio: "inherit" });
-  const pkg = path.join(output, `ReactNative.V8Jsi.Windows.${version}.nupkg`);
+  const pkg = path.join(output, `${spec.id}.${version}.nupkg`);
   if (fs.statSync(pkg).size >= 500 * 1024 * 1024) throw new Error("Legacy package exceeds 500 MiB");
   const packedFiles = zipFiles(pkg);
-  legacyCells(packedFiles, diagnostic);
+  legacyCells(packedFiles, diagnostic, appPlatform);
   checkLegacyFileList(legacyPayloadFiles(packedFiles), files);
   console.log(`Packed ${pkg}${diagnostic ? " (diagnostic)" : ""}`);
 }
@@ -125,13 +163,16 @@ function stagedFiles(root: string): string[] {
     .map(file => path.relative(root, path.join(file.parentPath, file.name)).replaceAll("\\", "/"));
 }
 
-export function expectedLegacyFiles(cells: readonly string[]): string[] {
+export function expectedLegacyFiles(
+  cells: readonly string[], appPlatform: LegacyAppPlatform = "win32",
+): string[] {
+  const spec = legacyPackageSpec(appPlatform);
   const manifest = JSON.parse(fs.readFileSync(path.join(contractDir, "sources.json"), "utf8"));
   return [...manifest.files.filter((file: { packagePath?: string }) => file.packagePath)
     .map((file: { packagePath: string }) => file.packagePath),
-    "build/native/ReactNative.V8Jsi.Windows.targets",
+    `build/native/${spec.targets}`,
     ...["LICENSE.jsi.md", "LICENSE.napi.md", "LICENSE.v8.md"].map(file => `license/${file}`),
-    ...cells.flatMap(cell => ["v8jsi.dll", "v8jsi.dll.lib"].map(file => `lib/win32/${cell}/${file}`))];
+    ...cells.flatMap(cell => ["v8jsi.dll", "v8jsi.dll.lib"].map(file => `${spec.libDir}/${cell}/${file}`))];
 }
 
 export function checkLegacyFileList(actual: readonly string[], expected: readonly string[]): void {
@@ -153,13 +194,15 @@ function zipFiles(file: string): string[] {
     `Add-Type -AssemblyName System.IO.Compression; $z = [IO.Compression.ZipFile]::OpenRead('${escaped}'); try { ConvertTo-Json -InputObject @($z.Entries | Where-Object { !$_.FullName.EndsWith('/') } | ForEach-Object { $_.FullName }) -Compress } finally { $z.Dispose() }`], { encoding: "utf8" }));
 }
 
-export function aggregateLegacy(inputs: readonly string[], destination: string): void {
+export function aggregateLegacy(
+  inputs: readonly string[], destination: string, appPlatform: LegacyAppPlatform = "win32",
+): void {
   const cells: string[] = [];
   const contents = new Map<string, Buffer>();
   for (const input of inputs) {
     const files = stagedFiles(input);
-    const selected = legacyCells(files, true);
-    checkLegacyFileList(files, expectedLegacyFiles(selected));
+    const selected = legacyCells(files, true, appPlatform);
+    checkLegacyFileList(files, expectedLegacyFiles(selected, appPlatform));
     for (const cell of selected) {
       if (cells.includes(cell)) throw new Error(`Duplicate legacy cell: ${cell}`);
       cells.push(cell);
@@ -170,7 +213,7 @@ export function aggregateLegacy(inputs: readonly string[], destination: string):
       contents.set(file, data);
     }
   }
-  legacyCells([...contents.keys()], false);
+  legacyCells([...contents.keys()], false, appPlatform);
   if (fs.existsSync(destination) && fs.readdirSync(destination).length) throw new Error("Aggregate directory must be empty");
   for (const [file, data] of contents) {
     const output = path.join(destination, file);

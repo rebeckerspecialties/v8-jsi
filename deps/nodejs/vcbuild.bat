@@ -91,6 +91,7 @@ set compile_commands=
 set cfg=
 set v8temporal=
 set v8windbg=
+set build_v8jsi_uwp=
 set exit_code=0
 
 :next-arg
@@ -185,6 +186,7 @@ if /i "%1"=="compile-commands" set compile_commands=1&goto arg-ok
 if /i "%1"=="cfg"           set cfg=1&goto arg-ok
 @rem v8-jsi: separate legacy engine configuration and narrow targets.
 if /i "%1"=="v8jsilegacy"   set build_v8jsi_legacy=1&goto arg-ok
+if /i "%1"=="v8jsiuwp"      set build_v8jsi_legacy=1&set build_v8jsi_uwp=1&goto arg-ok
 if /i "%1"=="v8jsi"         set build_v8jsi=1&goto arg-ok
 if /i "%1"=="v8jsisb"       set build_v8jsi=1&set build_v8jsisb=1&goto arg-ok
 if /i "%1"=="no-node"             set no_node=1&goto arg-ok
@@ -289,6 +291,7 @@ if defined cfg              set configure_flags=%configure_flags% --control-flow
 if defined v8temporal       set configure_flags=%configure_flags% --v8-enable-temporal-support
 if defined v8windbg         set configure_flags=%configure_flags% --enable-v8windbg
 if defined build_v8jsi_legacy set configure_flags=%configure_flags% --build-v8jsi-legacy
+if defined build_v8jsi_uwp    set configure_flags=%configure_flags% --build-v8jsi-uwp
 if defined build_v8jsi      set configure_flags=%configure_flags% --build-v8jsi
 if defined build_v8jsisb    set configure_flags=%configure_flags% --build-v8jsisb
 

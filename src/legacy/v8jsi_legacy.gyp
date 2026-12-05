@@ -63,13 +63,64 @@
       'defines!': ['_HAS_EXCEPTIONS=0'],
       'defines': ['BUILDING_V8JSI_SHARED', 'V8JSI_ENABLE_INSPECTOR', 'V8JSI_ENABLE_NODE_API'],
       'sources': ['<@(legacy_runtime_sources)', '<(SHARED_INTERMEDIATE_DIR)/v8jsi_legacy/version.rc'],
-      'conditions': [['v8_enable_cet_shadow_stack==1', {'defines': ['V8JSI_CET_STARTUP_CHECK']}]],
+      'conditions': [
+        ['v8_enable_cet_shadow_stack==1', {'defines': ['V8JSI_CET_STARTUP_CHECK']}],
+        ['build_v8jsi_uwp==1', {
+          'defines': ['WINAPI_FAMILY=WINAPI_FAMILY_APP', '_WIN32_WINNT=0x0A00', 'ASIO_WINDOWS_APP=1'],
+          'msvs_settings': {
+            'VCLinkerTool': {
+              'AdditionalDependencies': ['WindowsApp.lib'],
+              'AdditionalOptions': ['/APPCONTAINER'],
+              'IgnoreDefaultLibraryNames': [
+                'kernel32.lib', 'advapi32.lib', 'user32.lib', 'gdi32.lib',
+                'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'winmm.lib',
+                'dbghelp.lib', 'shlwapi.lib',
+              ],
+            },
+          },
+        }, {
+          'msvs_settings': {
+            'VCLinkerTool': {
+              'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib'],
+            },
+          },
+        }],
+        ['build_v8jsi_uwp==1 and target_arch=="x64"', {
+          'msvs_settings': {
+            'VCLinkerTool': {
+              'AdditionalLibraryDirectories': [
+                '$(VCToolsInstallDir)lib\\spectre\\x64\\store',
+                '$(VCToolsInstallDir)lib\\x64\\store',
+              ],
+            },
+          },
+        }],
+        ['build_v8jsi_uwp==1 and target_arch=="ia32"', {
+          'msvs_settings': {
+            'VCLinkerTool': {
+              'AdditionalLibraryDirectories': [
+                '$(VCToolsInstallDir)lib\\spectre\\x86\\store',
+                '$(VCToolsInstallDir)lib\\x86\\store',
+              ],
+            },
+          },
+        }],
+        ['build_v8jsi_uwp==1 and target_arch=="arm64"', {
+          'msvs_settings': {
+            'VCLinkerTool': {
+              'AdditionalLibraryDirectories': [
+                '$(VCToolsInstallDir)lib\\spectre\\arm64\\store',
+                '$(VCToolsInstallDir)lib\\arm64\\store',
+              ],
+            },
+          },
+        }],
+      ],
       'msvs_settings': {
         'VCCLCompilerTool': {'ExceptionHandling': 1, 'RuntimeTypeInfo': 'false'},
         'VCLinkerTool': {
           'ImportLibrary': '$(OutDir)$(TargetName)$(TargetExt).lib',
           'ProgramDatabaseFile': '$(OutDir)$(TargetName)$(TargetExt).pdb',
-          'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib'],
           'AdditionalOptions': ['/DEBUG:FULL', '/pdbstream:sourcelink=<(v8jsi_source_link_json)'],
         },
       },
@@ -104,8 +155,14 @@
       'defines!': ['_HAS_EXCEPTIONS=0'],
       'defines': ['V8JSI_ENABLE_INSPECTOR', 'V8JSI_ENABLE_NODE_API', 'V8JSI_LEGACY_STATIC_TESTS', 'JSI_TESTING_ONLY'],
       'sources': ['<@(legacy_runtime_sources)', '<(v8jsi_root)/src/legacy/inspector_tests.cpp'],
-      'msvs_settings': {'VCCLCompilerTool': {'ExceptionHandling': 1, 'RuntimeTypeInfo': 'false'},
-                       'VCLinkerTool': {'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib', 'iphlpapi.lib']}},
+      'msvs_settings': {'VCCLCompilerTool': {'ExceptionHandling': 1, 'RuntimeTypeInfo': 'false'}},
+      'conditions': [
+        ['build_v8jsi_uwp==1', {
+          'msvs_settings': {'VCLinkerTool': {'AdditionalDependencies': ['WindowsApp.lib', 'iphlpapi.lib']}},
+        }, {
+          'msvs_settings': {'VCLinkerTool': {'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib', 'iphlpapi.lib']}},
+        }],
+      ],
     },
     {
       'target_name': 'cet_tests_legacy',
@@ -116,8 +173,14 @@
       'defines!': ['_HAS_EXCEPTIONS=0'],
       'defines': ['V8JSI_ENABLE_INSPECTOR', 'V8JSI_ENABLE_NODE_API', 'V8JSI_TEST_WEBASSEMBLY', 'V8JSI_CET_STARTUP_CHECK'],
       'sources': ['<@(legacy_runtime_sources)', '<(v8jsi_root)/src/legacy/cet_tests.cpp'],
-      'msvs_settings': {'VCCLCompilerTool': {'ExceptionHandling': 1, 'RuntimeTypeInfo': 'false'},
-                       'VCLinkerTool': {'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib', 'iphlpapi.lib']}},
+      'msvs_settings': {'VCCLCompilerTool': {'ExceptionHandling': 1, 'RuntimeTypeInfo': 'false'}},
+      'conditions': [
+        ['build_v8jsi_uwp==1', {
+          'msvs_settings': {'VCLinkerTool': {'AdditionalDependencies': ['WindowsApp.lib', 'iphlpapi.lib']}},
+        }, {
+          'msvs_settings': {'VCLinkerTool': {'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib', 'iphlpapi.lib']}},
+        }],
+      ],
     },
     {
       'target_name': 'v8jsi_legacy_task_tests',
@@ -141,8 +204,14 @@
         'sources': ['<@(legacy_runtime_sources)', '<(v8jsi_root)/tests/legacy-acceptance/startup-policy.cpp'],
         'msvs_settings': {
           'VCCLCompilerTool': {'ExceptionHandling': 1, 'RuntimeTypeInfo': 'false'},
-          'VCLinkerTool': {'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib']},
         },
+        'conditions': [
+          ['build_v8jsi_uwp==1', {
+            'msvs_settings': {'VCLinkerTool': {'AdditionalDependencies': ['WindowsApp.lib']}},
+          }, {
+            'msvs_settings': {'VCLinkerTool': {'AdditionalDependencies': ['dbghelp.lib', 'bcrypt.lib', 'shlwapi.lib', 'winmm.lib', 'ws2_32.lib']}},
+          }],
+        ],
       },
       {
         'target_name': 'v8jsi_legacy_cetrun',

@@ -277,7 +277,8 @@ class Sampler::PlatformData {
   // Get a handle to the calling thread. This is the thread that we are
   // going to profile. We need to make a copy of the handle because we are
   // going to use it in the sampler thread.
-  PlatformData() {
+  PlatformData() : profiled_thread_(nullptr) {
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
     HANDLE current_process = GetCurrentProcess();
     BOOL result = DuplicateHandle(
         current_process, GetCurrentThread(), current_process, &profiled_thread_,
@@ -285,6 +286,7 @@ class Sampler::PlatformData {
         FALSE, 0);
     DCHECK(result);
     USE(result);
+#endif
   }
 
   ~PlatformData() {
@@ -610,6 +612,9 @@ void Sampler::DoSample() {
 #elif V8_OS_WIN || V8_OS_CYGWIN
 
 void Sampler::DoSample() {
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  return;
+#else
   HANDLE profiled_thread = platform_data()->profiled_thread();
   if (profiled_thread == nullptr) return;
 
@@ -638,6 +643,7 @@ void Sampler::DoSample() {
     SampleStack(state);
   }
   ResumeThread(profiled_thread);
+#endif
 }
 
 #elif V8_OS_FUCHSIA

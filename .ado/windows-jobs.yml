@@ -228,6 +228,48 @@ extends:
                     -Archive "$(Build.StagingDirectory)/out/cet-startup.tar"
               displayName: Stage legacy CET startup payload
 
+      # Legacy UWP (ReactNative.V8Jsi.Windows.UWP) mirrors the 6 legacy cells.
+      - ${{ each matrix in parameters.BuildMatrix }}:
+        - job: V8JsiBuildLegacyUwp_${{ matrix.Name }}
+          displayName: Build legacy UWP V8-JSI ${{ matrix.Name }}
+          dependsOn: V8JsiComputeVersion
+          timeoutInMinutes: 1200
+          ${{ if eq(matrix.BuildPlatform, 'arm64') }}:
+            pool:
+              name: windows-2025-1espt-arm64
+              image: windows-2025-1espt-arm64
+              os: windows
+              hostArchitecture: arm64
+          variables:
+          - name: Packaging.EnableSBOMSigning
+            value: ${{ startsWith(variables['System.CollectionUri'], 'https://dev.azure.com/microsoft') }}
+          templateContext:
+            sdl:
+              codeql:
+                compiled:
+                  enabled: false
+            outputs:
+            - output: pipelineArtifact
+              artifactName: ${{ matrix.Name }}-legacy-uwp
+              targetPath: $(Build.StagingDirectory)\out
+          steps:
+          - ${{ if eq(matrix.BuildPlatform, 'arm64') }}:
+            - template: /.ado/ensure-node10-shim.yml@self
+          - task: UseNode@1
+            inputs:
+              version: '24.x'
+          - task: NuGetToolInstaller@1
+            inputs:
+              versionSpec: ">=4.6.0"
+          - task: NuGetAuthenticate@1
+            displayName: Authenticate NuGet (BinSkim feed)
+          - template: /.ado/windows-build-legacy.yml@self
+            parameters:
+              buildPlatform: ${{ matrix.BuildPlatform }}
+              buildConfiguration: ${{ matrix.BuildConfiguration }}
+              appPlatform: uwp
+              isPublish: ${{ parameters.isPublish }}
+
       - ${{ each matrix in parameters.BuildMatrix }}:
         - job: V8JsiBuildNew_${{ matrix.Name }}
           displayName: Build V8-JSI (Node.js source) ${{ matrix.Name }}
@@ -919,6 +961,65 @@ extends:
               if ($zip.Entries.FullName -match '\.pdb$') { throw 'PDB in final legacy package' }
             } finally { $zip.Dispose() }
           displayName: Check final package after signing
+
+      - job: V8JsiCreateNugetLegacyUwp
+        displayName: Create legacy UWP NuGet
+        dependsOn:
+        - V8JsiComputeVersion
+        - ${{ each matrix in parameters.BuildMatrix }}:
+          - V8JsiBuildLegacyUwp_${{ matrix.Name }}
+        variables:
+        - name: Packaging.EnableSBOMSigning
+          value: ${{ startsWith(variables['System.CollectionUri'], 'https://dev.azure.com/microsoft') }}
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            artifactName: published-packages-legacy-uwp
+            targetPath: $(Build.StagingDirectory)\out\pkg
+        steps:
+        - template: /.ado/overlay-version-config.yml@self
+        - task: UseNode@1
+          inputs:
+            version: '24.x'
+        - task: NuGetToolInstaller@1
+          inputs:
+            versionSpec: ">=4.6.0"
+        - ${{ each matrix in parameters.BuildMatrix }}:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              artifact: ${{ matrix.Name }}-legacy-uwp
+              path: $(Build.StagingDirectory)\legacy-uwp-cells\${{ matrix.Name }}
+        - pwsh: |
+            $cells = Get-ChildItem "$(Build.StagingDirectory)\legacy-uwp-cells" -Directory
+            $arguments = @()
+            foreach ($cell in $cells) { $arguments += '--aggregate', (Join-Path $cell.FullName 'pkg-staging') }
+            node scripts/legacy-build.ts @arguments --app-platform uwp --output "$(Build.StagingDirectory)\out\pkg-staging"
+            if ($LASTEXITCODE -ne 0) { throw 'Legacy UWP aggregation failed' }
+            node scripts/legacy-build.ts --pack "$(Build.StagingDirectory)\out\pkg-staging" --app-platform uwp --output "$(Build.StagingDirectory)\out\pkg"
+            if ($LASTEXITCODE -ne 0) { throw 'Legacy UWP pack failed' }
+          displayName: Aggregate six UWP cells and pack (file list, version, zero PDB, size gates)
+          workingDirectory: $(Build.SourcesDirectory)
+        # Guardian scans pkg-staging; add matching PDBs only after the PDB-free package is sealed.
+        - ${{ each matrix in parameters.BuildMatrix }}:
+          - pwsh: |
+              Copy-Item "$(Build.StagingDirectory)\legacy-uwp-cells\${{ matrix.Name }}\symbols\${{ matrix.BuildPlatform }}-${{ matrix.BuildConfiguration }}\v8jsi.dll.pdb" "$(Build.StagingDirectory)\out\pkg-staging\lib\uwp\${{ matrix.BuildConfiguration }}\${{ matrix.BuildPlatform }}\v8jsi.dll.pdb" -ErrorAction Stop
+            displayName: Stage ${{ matrix.Name }} UWP PDB for Guardian
+        - ${{ if parameters.isPublish }}:
+          - template: /.ado/templates/esrp-codesign-nuget.yml@self
+            parameters:
+              folderPath: $(Build.StagingDirectory)\out\pkg
+              pattern: ReactNative.V8Jsi.Windows.UWP.*.nupkg
+          - pwsh: |
+              Get-ChildItem -LiteralPath "$(Build.StagingDirectory)\out\pkg" -Filter "CodeSignSummary-*.md" -File -ErrorAction Stop | Remove-Item -Force -ErrorAction Stop
+            displayName: Remove NuGet signing summary
+        - pwsh: |
+            $packages = @(Get-ChildItem -LiteralPath "$(Build.StagingDirectory)\out\pkg" -Force -ErrorAction Stop)
+            if ($packages.Count -ne 1 -or $packages[0].PSIsContainer -or $packages[0].Name -notlike 'ReactNative.V8Jsi.Windows.UWP.*.nupkg' -or $packages[0].Length -ge 500MB) { throw 'Invalid final legacy UWP package count or size' }
+            $zip = [IO.Compression.ZipFile]::OpenRead($packages[0].FullName)
+            try {
+              if ($zip.Entries.FullName -match '\.pdb$') { throw 'PDB in final legacy UWP package' }
+            } finally { $zip.Dispose() }
+          displayName: Check final UWP package after signing
 
       - job: V8JsiAcceptanceLegacy_x64host
         displayName: Legacy acceptance (x64 and x86, Debug and Release)

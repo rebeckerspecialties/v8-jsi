@@ -6,16 +6,54 @@ import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { repoRoot, run, ensureSupportedPython, ensureNasm, nasmRequiredForTarget,
-         prependToPath, findDumpbin, checkCetHeaders, dumpbinExportNames, ensureBinSkimExe, analyzeBinSkim, crtDependencyLines } from "./build-common.ts";
-import { checkArchiveFileCfg, checkPeFlags, checkIteratorConfiguration, linkedArchiveNames, checkLegacyStartupFlags, legacyCetArtifacts, checkLegacyHardeningProject } from "./legacy-checks.ts";
+         prependToPath, findDumpbin, checkCetHeaders, dumpbinExportNames, dumpbinDependentDlls, ensureBinSkimExe, analyzeBinSkim, crtDependencyLines } from "./build-common.ts";
+import { checkArchiveFileCfg, checkPeFlags, checkIteratorConfiguration, linkedArchiveNames, checkLegacyStartupFlags, legacyCetArtifacts, checkLegacyHardeningProject, checkUwpImports, type LegacyAppPlatform } from "./legacy-checks.ts";
 
 import { legacyTestEnvironment, runLegacySuite, legacySuiteFilter, requireLegacyTests } from "./legacy-test-runner.ts";
 import { stageLegacy, packLegacy, aggregateLegacy, checkLegacyDllIdentity } from "./legacy-package.ts";
 import { checkLegacyExports, checkLegacySources, checkLegacyProject, checkLegacyIncludes } from "./legacy-checks.ts";
 
+function resolveUwpVclibsDir(platform: string, configuration: string): string {
+  const isDebug = configuration === "debug";
+  const marker = isDebug ? "vcruntime140d_app.dll" : "vcruntime140_app.dll";
+  const override = process.env.V8JSI_UWP_VCLIBS_DIR;
+  if (override && fs.existsSync(path.join(override, marker))) return override;
+
+  const pkgName = isDebug ? "Microsoft.VCLibs.140.00.Debug" : "Microsoft.VCLibs.140.00";
+  const arch = platform === "arm64" ? "Arm64" : platform.toUpperCase();
+  const appxLocation = execFileSync("pwsh", ["-NoProfile", "-Command",
+    `$p = Get-AppxPackage -Name '${pkgName}' -ErrorAction SilentlyContinue | Where-Object { $_.Architecture -eq '${arch}' } | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1; if ($p) { Write-Output $p.InstallLocation }`],
+    { encoding: "utf8" }).trim();
+  if (appxLocation && fs.existsSync(path.join(appxLocation, marker))) return appxLocation;
+
+  const pf86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+  const flavor = isDebug ? "Debug" : "Retail";
+  const candidates = [
+    path.join(pf86, "Microsoft SDKs", "Windows Kits", "10", "ExtensionSDKs", "Microsoft.VCLibs", "14.0", "Appx", flavor, platform),
+    path.join(pf86, "Microsoft SDKs", "Windows Kits", "10", "ExtensionSDKs", "Microsoft.VCLibs.Desktop", "14.0", "Appx", flavor, platform),
+  ];
+  for (const dir of candidates) {
+    if (!fs.existsSync(dir)) continue;
+    const appx = fs.readdirSync(dir).find(file => /\.appx$/i.test(file));
+    if (!appx) continue;
+    const extracted = path.join(repoRoot, "out", "legacy", "vclibs", `${platform}-${configuration}`);
+    if (!fs.existsSync(path.join(extracted, marker))) {
+      fs.mkdirSync(extracted, { recursive: true });
+      const src = path.join(dir, appx).replaceAll("'", "''");
+      const dst = extracted.replaceAll("'", "''");
+      execFileSync("pwsh", ["-NoProfile", "-Command",
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z = [IO.Compression.ZipFile]::OpenRead('${src}'); try { foreach ($e in $z.Entries) { if ($e.Name -match '_app\\.dll$') { [IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path '${dst}' $e.Name), $true) } } } finally { $z.Dispose() }`],
+        { stdio: "inherit" });
+    }
+    if (fs.existsSync(path.join(extracted, marker))) return extracted;
+  }
+  throw new Error(`Could not locate ${pkgName} (${arch}) containing ${marker}. Install the Visual Studio UWP C++ workload or set V8JSI_UWP_VCLIBS_DIR.`);
+}
+
 const { values: args } = parseArgs({ allowNegative: true, options: {
   platform: { type: "string", default: "x64" },
   configuration: { type: "string", default: "release" },
+  "app-platform": { type: "string", default: "win32" },
   build: { type: "boolean", default: true },
   test: { type: "boolean", default: false },
   check: { type: "boolean", default: false },
@@ -28,21 +66,23 @@ const { values: args } = parseArgs({ allowNegative: true, options: {
   help: { type: "boolean", default: false },
 } });
 if (args.help) {
-  console.log("Usage: node scripts/legacy-build.ts --platform x64|x86|arm64 --configuration release|debug [--no-build] [--test] [--gtest-filter <filter>] [--check] [--stage <dir>] | --pack <dir> [--output <dir>] [--diagnostic-pack] | --aggregate <cell-dir> (repeat for each cell) --output <dir>");
+  console.log("Usage: node scripts/legacy-build.ts --platform x64|x86|arm64 --configuration release|debug [--app-platform win32|uwp] [--no-build] [--test] [--gtest-filter <filter>] [--check] [--stage <dir>] | --pack <dir> [--app-platform win32|uwp] [--output <dir>] [--diagnostic-pack] | --aggregate <cell-dir> (repeat for each cell) [--app-platform win32|uwp] --output <dir>");
   process.exit(0);
 }
 if (process.platform !== "win32" || !["x64", "x86", "arm64"].includes(args.platform) ||
-    !["release", "debug"].includes(args.configuration)) throw new Error("Invalid Windows build configuration");
+    !["release", "debug"].includes(args.configuration) ||
+    !["win32", "uwp"].includes(args["app-platform"])) throw new Error("Invalid Windows build configuration");
+const appPlatform = args["app-platform"] as LegacyAppPlatform;
 if (args["diagnostic-pack"] && !args.pack) throw new Error("--diagnostic-pack requires --pack");
 if (args.aggregate) {
   if (!args.output) throw new Error("--aggregate requires an explicit --output");
   if (args.pack || args.stage || args.test || args.check) throw new Error("Aggregate cannot be combined with build operations");
-  aggregateLegacy(args.aggregate.map(input => path.resolve(input)), path.resolve(args.output));
+  aggregateLegacy(args.aggregate.map(input => path.resolve(input)), path.resolve(args.output), appPlatform);
   process.exit(0);
 }
 if (args.pack) {
   if (args.stage || args.test || args.check) throw new Error("Pack cannot be combined with build operations");
-  packLegacy(path.resolve(args.pack), path.resolve(args.output ?? "out/legacy/pkg"), args["diagnostic-pack"]);
+  packLegacy(path.resolve(args.pack), path.resolve(args.output ?? "out/legacy/pkg"), args["diagnostic-pack"], appPlatform);
   process.exit(0);
 }
 if (args.stage && args.build) throw new Error("Staging requires --no-build");
@@ -56,7 +96,8 @@ if (args.build) {
   const env = { ...process.env };
   ensureSupportedPython(env);
   if (nasmRequiredForTarget(args.platform)) prependToPath(env, ensureNasm(env));
-  run("cmd.exe", ["/c", ".\\vcbuild.bat", args.configuration, args.platform, "v8jsilegacy", "cfg", "without-intl",
+  const legacyTarget = appPlatform === "uwp" ? "v8jsiuwp" : "v8jsilegacy";
+  run("cmd.exe", ["/c", ".\\vcbuild.bat", args.configuration, args.platform, legacyTarget, "cfg", "without-intl",
                  "no-node", "no-cctest", "no-embedtest", "no-openssl-cli", "no-fuzzers", "no-nop", "no-overlapped-checker"],
       { cwd: nodeDir, env });
   const seconds = Math.floor((Date.now() - started) / 1000);
@@ -78,6 +119,12 @@ if (args.test || args.check || args.stage) {
   for (const [key, value] of Object.entries(expected)) {
     if (v[key] !== value) throw new Error(`Legacy configuration mismatch: ${key}`);
   }
+  if ((v.build_v8jsi_uwp ?? 0) !== (appPlatform === "uwp" ? 1 : 0)) {
+    throw new Error("Legacy configuration mismatch: build_v8jsi_uwp");
+  }
+  if (appPlatform === "uwp" && v.force_dynamic_crt !== 1) {
+    throw new Error("Legacy configuration mismatch: force_dynamic_crt");
+  }
 }
 if (args.test) {
   if (args.platform !== process.arch && !(args.platform === "x86" && process.arch === "x64")) {
@@ -86,7 +133,12 @@ if (args.test) {
   let selectedTests = 0;
   const allowEmpty = args["gtest-filter"] !== undefined;
   const suiteEnv = legacyTestEnvironment(process.env, args["gtest-filter"]);
-  execFileSync(path.join(output, "v8jsi_legacy_task_tests.exe"), [], { cwd: output, stdio: "inherit", timeout: 60000 });
+  if (appPlatform === "uwp") {
+    const vclibsDir = resolveUwpVclibsDir(args.platform, args.configuration);
+    prependToPath(suiteEnv, vclibsDir);
+    console.log(`UWP VCLibs runtime directory: ${vclibsDir}`);
+  }
+  execFileSync(path.join(output, "v8jsi_legacy_task_tests.exe"), [], { cwd: output, env: suiteEnv, stdio: "inherit", timeout: 60000 });
   selectedTests += runLegacySuite(path.join(output, "inspector_tests_legacy.exe"),
     ["--gtest_filter=LegacyInstrumentationFlags.*"],
     { cwd: output, env: suiteEnv, stdio: "inherit", timeout: 60000, countFilter: args["gtest-filter"] });
@@ -173,7 +225,7 @@ if (args.check) {
   checkIteratorConfiguration(config.target_defaults.configurations, args.platform, projects);
   const project = fs.readFileSync(path.join(nodeDir, "v8jsi_legacy.vcxproj"), "utf8");
   checkLegacyProject(project);
-  checkLegacyHardeningProject(project);
+  checkLegacyHardeningProject(project, appPlatform);
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, "src/legacy/sources.json"), "utf8"));
   checkLegacyIncludes(fs.readFileSync(path.join(output, "obj/v8jsi_legacy/v8jsi_legacy.tlog/Microsoft.Build.CPPTasks.CL.read.1.tlog"), "utf16le"), repoRoot,
     manifest.files.filter((file: { kind: string }) => file.kind === "shared").map((file: { path: string }) => file.path));
@@ -188,7 +240,7 @@ if (args.check) {
   const dll = path.join(output, "v8jsi.dll");
   const expectedExports = JSON.parse(fs.readFileSync(path.join(repoRoot, "src/legacy/exports.json"), "utf8"));
   checkLegacyExports(dumpbinExportNames(dll), expectedExports, args.platform);
-  checkPeFlags(fs.readFileSync(dll), args.platform !== "x86");
+  checkPeFlags(fs.readFileSync(dll), args.platform !== "x86", appPlatform);
   const dumpbin = findDumpbin();
   for (const [name, compatible] of legacyCetArtifacts(args.platform)) {
     const binary = path.join(output, name);
@@ -196,19 +248,25 @@ if (args.check) {
   }
   const version = JSON.parse(fs.readFileSync(path.join(repoRoot, "config.json"), "utf8")).version;
   checkLegacyDllIdentity(dll, version);
-  const imports = crtDependencyLines(dll);
-  if (!imports.some(line => /api-ms-win-crt|ucrtbase/i.test(line)) || imports.some(line => /(?:msvcp|vcruntime)\d/i.test(line))) {
-    throw new Error("Legacy Hybrid CRT import mismatch");
+  if (appPlatform === "uwp") {
+    const dependents = dumpbinDependentDlls(dll);
+    checkUwpImports(dependents, args.configuration);
+    console.log(`UWP imports (${dependents.length}): ${dependents.join(", ")}`);
+  } else {
+    const imports = crtDependencyLines(dll);
+    if (!imports.some(line => /api-ms-win-crt|ucrtbase/i.test(line)) || imports.some(line => /(?:msvcp|vcruntime)\d/i.test(line))) {
+      throw new Error("Legacy Hybrid CRT import mismatch");
+    }
   }
   // V8 archives retain MD5 records, buffer-less thunks lack GS metadata, and
   // clang-cl cannot emit x86 SafeSEH. Non-x64 has no CET shadow stacks.
   const residuals = new Set(["BA2004", "BA2014", "BA2018"]);
   if (args.platform !== "x64") residuals.add("BA2025");
   const binskim = process.env.BINSKIM_EXE ?? await ensureBinSkimExe(path.join(repoRoot, "out/tools"));
-  if (!analyzeBinSkim(binskim, [dll], path.join(output, "v8jsi.binskim.sarif"), "legacy engine", residuals)) {
+  if (!analyzeBinSkim(binskim, [dll], path.join(output, "v8jsi.binskim.sarif"), `legacy ${appPlatform} engine`, residuals)) {
     throw new Error("Legacy BinSkim gate failed");
   }
-  console.log("Legacy engine hardening checks passed");
+  console.log(`Legacy ${appPlatform} engine hardening checks passed`);
 }
 
-if (args.stage) stageLegacy(output, path.resolve(args.stage), args.platform, args.configuration === "release" ? "Release" : "Debug");
+if (args.stage) stageLegacy(output, path.resolve(args.stage), args.platform, args.configuration === "release" ? "Release" : "Debug", appPlatform);

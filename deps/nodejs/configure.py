@@ -1205,6 +1205,12 @@ parser.add_argument('--build-v8jsi-legacy',
     default=None,
     help='build the legacy v8jsi engine with pointer compression, without sandbox')
 
+parser.add_argument('--build-v8jsi-uwp',
+    action='store_true',
+    dest='build_v8jsi_uwp',
+    default=None,
+    help='build the legacy v8jsi engine for UWP (WINAPI_FAMILY_APP, dynamic Store CRT, /APPCONTAINER)')
+
 parser.add_argument('--libdir',
     action='store',
     dest='libdir',
@@ -1340,6 +1346,8 @@ parser.add_argument('--use-ccache-win',
 (options, args) = parser.parse_known_args()
 
 # v8-jsi: legacy and ABI-backed engines cannot share build settings.
+if options.build_v8jsi_uwp:
+  options.build_v8jsi_legacy = True
 if options.build_v8jsi_legacy and (options.build_v8jsi or options.build_v8jsisb):
   parser.error('--build-v8jsi-legacy is exclusive with --build-v8jsi/--build-v8jsisb')
 
@@ -2368,8 +2376,10 @@ def configure_v8(o, configs):
   o['variables']['node_use_v8_platform'] = b(not options.without_v8_platform)
   o['variables']['node_use_bundled_v8'] = b(not options.without_bundled_v8)
   # v8-jsi: Windows shared builds (libnode.dll) keep V8 on the static C++
-  # runtime, matching common.gypi (the Hybrid CRT).
-  o['variables']['force_dynamic_crt'] = 1 if options.shared and flavor != 'win' else 0
+  # runtime, matching common.gypi (the Hybrid CRT). UWP builds use the dynamic
+  # Store CRT (/MD or /MDd) as required by Microsoft Store certification.
+  o['variables']['force_dynamic_crt'] = 1 if (
+      (options.shared and flavor != 'win') or options.build_v8jsi_uwp) else 0
   o['variables']['node_enable_d8'] = b(options.enable_d8)
   o['variables']['node_enable_v8windbg'] = b(options.enable_v8windbg)
   o['variables']['node_enable_v8debughelper'] = b(options.enable_v8debughelper)
@@ -3130,6 +3140,8 @@ if options.build_v8jsi_legacy:
   output['variables']['v8jsi_source_link_json'] = os.path.join(
       os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
       'out', 'legacy', 'source_link_gen.json')
+if options.build_v8jsi_uwp:
+  output['variables']['build_v8jsi_uwp'] = 1
 
 # variables should be a root level element,
 # move everything else to target_defaults

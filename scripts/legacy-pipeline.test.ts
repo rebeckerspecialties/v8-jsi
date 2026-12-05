@@ -69,6 +69,17 @@ test("legacy packages publish only to internal feeds and nuget.org stays LibNode
   assert.equal(publicJobs.length, 1);
   assert.match(publicJobs[0], /Contents: 'Microsoft\.JavaScript\.LibNode\.\*\.nupkg'/);
   assert.doesNotMatch(publicJobs[0], /ReactNative\.V8Jsi\.Windows|published-packages-legacy/);
+
+  const uwpGlob = "$(Pipeline.Workspace)/published-packages-legacy-uwp/ReactNative.V8Jsi.Windows.UWP.*.nupkg";
+  for (const prefix of ["ms_react_native_nuget", "office_nuget"]) {
+    const body = releaseJob(`${prefix}_job_legacy_uwp`);
+    const pushes = [...body.matchAll(/packagesToPush: ['"]?([^'"\n]+)/g)].map(match => match[1].trim());
+    assert.deepEqual(pushes, [uwpGlob]);
+    assert.doesNotMatch(body, /nuget\.org|EsrpRelease|libnode-packages/);
+  }
+  const uwpPack = job("V8JsiCreateNugetLegacyUwp");
+  const uwpCopy = uwpPack.match(/Copy-Item .*v8jsi\.dll\.pdb.*-ErrorAction Stop/)![0];
+  assert.ok(uwpPack.indexOf(uwpCopy) > uwpPack.indexOf("if ($LASTEXITCODE -ne 0) { throw 'Legacy UWP pack failed' }"));
 });
 
 test("legacy symbols compare every cell with the packed package and reject absent or differing images", () => {

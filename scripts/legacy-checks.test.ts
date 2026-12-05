@@ -244,3 +244,51 @@ test("refresh updates modern enforced pins without changing provenance or restor
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+import { checkUwpImports } from "./legacy-checks.ts";
+
+test("PE flags enforce APPCONTAINER for UWP and forbid it for Win32", () => {
+  assert.doesNotThrow(() => checkPeFlags(pe(0x5160), true, "uwp"));
+  assert.throws(() => checkPeFlags(pe(0x4160), true, "uwp"), /missing APPCONTAINER/);
+  assert.throws(() => checkPeFlags(pe(0x5160), true, "win32"), /unexpectedly has APPCONTAINER/);
+});
+
+test("UWP compiler hardening requires dynamic Store CRT and /APPCONTAINER", () => {
+  const group = (config: string, runtime: string, link = "/APPCONTAINER") =>
+    `<ItemDefinitionGroup Condition="${config}|x64"><ClCompile>/ZH:SHA_256<BufferSecurityCheck>true</BufferSecurityCheck><RuntimeLibrary>${runtime}</RuntimeLibrary></ClCompile><Link><AdditionalOptions>${link}</AdditionalOptions></Link></ItemDefinitionGroup>`;
+  const valid = group("Debug", "MultiThreadedDebugDLL") + group("Release", "MultiThreadedDLL");
+  checkLegacyHardeningProject(valid, "uwp");
+  assert.throws(() => checkLegacyHardeningProject(valid.replace("/APPCONTAINER", ""), "uwp"), /missing: \/APPCONTAINER/);
+  assert.throws(() => checkLegacyHardeningProject(valid.replace("MultiThreadedDLL", "MultiThreaded"), "uwp"), /missing: <RuntimeLibrary>MultiThreadedDLL/);
+  const win32WithAppContainer = group("Debug", "MultiThreadedDebug", "/APPCONTAINER") + group("Release", "MultiThreaded", "/APPCONTAINER");
+  assert.throws(() => checkLegacyHardeningProject(win32WithAppContainer, "win32"), /unexpectedly sets \/APPCONTAINER/);
+});
+
+test("UWP import gate requires Store CRT and rejects desktop DLLs", () => {
+  const release = [
+    "VCRUNTIME140_APP.dll",
+    "VCRUNTIME140_1_APP.dll",
+    "MSVCP140_APP.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-core-memory-l1-1-5.dll",
+    "WS2_32.dll",
+  ];
+  checkUwpImports(release, "release");
+  const debug = [
+    "VCRUNTIME140D_APP.dll",
+    "VCRUNTIME140_1D_APP.dll",
+    "MSVCP140D_APP.dll",
+    "MSVCP140D_ATOMIC_WAIT_APP.dll",
+    "ucrtbased.dll",
+    "api-ms-win-core-heap-l1-1-0.dll",
+  ];
+  checkUwpImports(debug, "debug");
+  for (const forbidden of ["KERNEL32.dll", "ADVAPI32.dll", "WINMM.dll", "dbghelp.dll", "VCRUNTIME140.dll", "MSVCP140.dll"]) {
+    assert.throws(() => checkUwpImports([...release, forbidden], "release"), /forbidden desktop import/);
+  }
+  assert.throws(() => checkUwpImports(release, "debug"), /forbidden desktop import|Store CRT import mismatch/);
+  assert.throws(() => checkUwpImports(debug, "release"), /forbidden desktop import|Store CRT import mismatch/);
+  assert.throws(() => checkUwpImports(["api-ms-win-core-heap-l1-1-0.dll"], "release"), /Store CRT import mismatch/);
+  assert.throws(() => checkUwpImports([], "release"), /empty/);
+});
+

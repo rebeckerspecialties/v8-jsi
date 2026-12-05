@@ -34,6 +34,9 @@ namespace absl {
 ABSL_NAMESPACE_BEGIN
 namespace time_internal {
 namespace cctz {
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+std::string GetWindowsLocalTimeZone() { return std::string(); }
+#else
 namespace {
 
 // Define UChar as wchar_t here because Win32 APIs receive UTF-16 strings as
@@ -179,6 +182,7 @@ std::string GetWindowsLocalTimeZone() {
     }
   }
 }
+#endif
 
 }  // namespace cctz
 }  // namespace time_internal

@@ -18,8 +18,10 @@
 
 #include <windows.h>
 
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 // This has to come after windows.h.
 #include <versionhelpers.h>  // For IsWindows8OrGreater().
+#endif
 
 namespace v8 {
 namespace internal {
@@ -33,7 +35,9 @@ bool CanRegisterUnwindInfoForNonABICompliantCodeRange() {
 
 bool RegisterUnwindInfoForExceptionHandlingOnly() {
   DCHECK(CanRegisterUnwindInfoForNonABICompliantCodeRange());
-#if defined(V8_OS_WIN_ARM64)
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  return true;
+#elif defined(V8_OS_WIN_ARM64)
   return !v8_flags.win64_unwinding_info;
 #else
   return !IsWindows8OrGreater() || !v8_flags.win64_unwinding_info;
@@ -463,6 +467,7 @@ void InitUnwindingRecord(Record* record, size_t code_size_in_bytes) {
 
 namespace {
 
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 V8_DECLARE_ONCE(load_ntdll_unwinding_functions_once);
 static decltype(
     &::RtlAddGrowableFunctionTable) add_growable_function_table_func = nullptr;
@@ -519,6 +524,7 @@ void DeleteGrowableFunctionTable(PVOID dynamic_table) {
 
   delete_growable_function_table_func(dynamic_table);
 }
+#endif  // WINAPI_PARTITION_DESKTOP
 
 }  // namespace
 
@@ -549,12 +555,19 @@ void RegisterNonABICompliantCodeRange(void* start, size_t size_in_bytes) {
                                   reinterpret_cast<DWORD64>(start)));
 
       // Protect reserved page against modifications.
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+      ULONG old_protect;
+      CHECK(VirtualProtectFromApp(start, sizeof(ExceptionHandlerRecord),
+                                  PAGE_EXECUTE_READ, &old_protect));
+#else
       DWORD old_protect;
       CHECK(VirtualProtect(start, sizeof(ExceptionHandlerRecord),
                            PAGE_EXECUTE_READ, &old_protect));
+#endif
     }
 #endif  // V8_OS_WIN_X64
   } else {
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
     CodeRangeUnwindingRecord* record = new (start) CodeRangeUnwindingRecord();
     InitUnwindingRecord(record, size_in_bytes);
 
@@ -569,6 +582,9 @@ void RegisterNonABICompliantCodeRange(void* start, size_t size_in_bytes) {
     DWORD old_protect;
     CHECK(VirtualProtect(start, sizeof(CodeRangeUnwindingRecord),
                          PAGE_EXECUTE_READ, &old_protect));
+#else
+    UNREACHABLE();
+#endif
   }
 }
 
@@ -585,12 +601,19 @@ void UnregisterNonABICompliantCodeRange(void* start) {
       CHECK(::RtlDeleteFunctionTable(record->runtime_function));
 
       // Unprotect reserved page.
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+      ULONG old_protect;
+      CHECK(VirtualProtectFromApp(start, sizeof(ExceptionHandlerRecord),
+                                  PAGE_READWRITE, &old_protect));
+#else
       DWORD old_protect;
       CHECK(VirtualProtect(start, sizeof(ExceptionHandlerRecord),
                            PAGE_READWRITE, &old_protect));
+#endif
     }
 #endif  // V8_OS_WIN_X64
   } else {
+#if !defined(WINAPI_FAMILY) || WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
     CodeRangeUnwindingRecord* record =
         reinterpret_cast<CodeRangeUnwindingRecord*>(start);
     if (record->dynamic_table) {
@@ -601,6 +624,9 @@ void UnregisterNonABICompliantCodeRange(void* start) {
     DWORD old_protect;
     CHECK(VirtualProtect(start, sizeof(CodeRangeUnwindingRecord),
                          PAGE_READWRITE, &old_protect));
+#else
+    UNREACHABLE();
+#endif
   }
 }
 

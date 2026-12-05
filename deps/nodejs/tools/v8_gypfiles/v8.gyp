@@ -62,6 +62,18 @@
           'BUILDING_V8_PLATFORM_SHARED',  # Make V8_PLATFORM_EXPORT visible.
         ]
       }],
+      ['OS=="win" and build_v8jsi_uwp==1', {
+        'defines': [
+          'WINAPI_FAMILY=WINAPI_FAMILY_APP',
+        ],
+        'msvs_settings': {
+          'VCLinkerTool': {
+            'AdditionalDependencies': [
+              'WindowsApp.lib',
+            ],
+          },
+        },
+      }],
       # The V8 static libraries get linked into libv8_debug_helper too, and
       # the local-exec TLS model is only valid in an executable.
       ['node_shared=="true" or node_enable_v8debughelper=="true"', {
@@ -1628,25 +1640,42 @@
             '<(V8_ROOT)/src/base/win32-headers.h',
           ],
           'defines': ['_CRT_RAND_S'], # for rand_s()
-          'direct_dependent_settings': {
-            'msvs_settings': {
-              'VCLinkerTool': {
-                'AdditionalDependencies': [
-                  'dbghelp.lib',
-                  'winmm.lib',
-                  'ws2_32.lib'
-                ]
-              }
-            },
+          'all_dependent_settings': {
             'conditions': [
-              ['v8_enable_etw_stack_walking==1', {
+              ['build_v8jsi_uwp==1', {
                 'msvs_settings': {
                   'VCLinkerTool': {
                     'AdditionalDependencies': [
-                      'advapi32.lib',
+                      'WindowsApp.lib',
                     ],
                   },
                 },
+              }],
+            ],
+          },
+          'direct_dependent_settings': {
+            'conditions': [
+              ['build_v8jsi_uwp==0', {
+                'msvs_settings': {
+                  'VCLinkerTool': {
+                    'AdditionalDependencies': [
+                      'dbghelp.lib',
+                      'winmm.lib',
+                      'ws2_32.lib'
+                    ]
+                  }
+                },
+                'conditions': [
+                  ['v8_enable_etw_stack_walking==1', {
+                    'msvs_settings': {
+                      'VCLinkerTool': {
+                        'AdditionalDependencies': [
+                          'advapi32.lib',
+                        ],
+                      },
+                    },
+                  }],
+                ],
               }],
             ],
           },

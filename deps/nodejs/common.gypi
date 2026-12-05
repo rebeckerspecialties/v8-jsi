@@ -2,6 +2,7 @@
   'variables': {
     # v8-jsi: the legacy static engine must not export V8's C++ API.
     'build_v8jsi_legacy%': 0,
+    'build_v8jsi_uwp%': 0,
     'configuring_node%': 0,
     'asan%': 0,
     'ubsan%': 0,
@@ -143,8 +144,14 @@
           # v8-jsi: the shared library (libnode.dll) also uses the static C++
           # runtime; src/libnode_settings.gypi links the system UCRT instead of
           # the static one (the Hybrid CRT), so consumers need no VC++
-          # redistributable.
-          'MSVC_runtimeType': 1,    # MultiThreadedDebug (/MTd)
+          # redistributable. UWP builds opt into force_dynamic_crt=1 (/MDd).
+          'conditions': [
+            ['force_dynamic_crt==1', {
+              'MSVC_runtimeType': 3,  # MultiThreadedDebugDLL (/MDd)
+            }, {
+              'MSVC_runtimeType': 1,  # MultiThreadedDebug (/MTd)
+            }],
+          ],
         },
         'defines': [ 'DEBUG', '_DEBUG' ],
         'cflags': [ '-g', '-O0' ],
@@ -182,9 +189,14 @@
           'v8_enable_handle_zapping': 0,
           'pgo_generate': ' -fprofile-generate ',
           'pgo_use': ' -fprofile-use -fprofile-correction ',
-          # v8-jsi: static C++ runtime for the shared library too (see Debug).
-          'MSVC_runtimeType': 0,    # MultiThreaded (/MT)
+          # v8-jsi: static C++ runtime for the shared library too (see Debug);
+          # UWP builds opt into force_dynamic_crt=1 (/MD).
           'conditions': [
+            ['force_dynamic_crt==1', {
+              'MSVC_runtimeType': 2,  # MultiThreadedDLL (/MD)
+            }, {
+              'MSVC_runtimeType': 0,  # MultiThreaded (/MT)
+            }],
             ['clang==1', {
               'lto': ' -flto ', # Clang
               'pgo_use': '-fprofile-use=<(pgo_profile)',

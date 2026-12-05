@@ -112,51 +112,56 @@
         'DataExecutionPrevention': 2,
       },
     },
-    'configurations': {
-      'Release': {
-        'msvs_settings': {
-          'VCLinkerTool': {
-            'AdditionalDependencies': [ 'ucrt.lib' ],
-            # GYP wants the MSVS-side name `IgnoreDefaultLibraryNames`. The
-            # MSBuild-side name `IgnoreSpecificDefaultLibraries` is silently
-            # dropped by GYP's MSVSSettings.py emit pass -- linker then sees
-            # both libucrt.lib and ucrt.lib and fails with duplicate symbols.
-            'IgnoreDefaultLibraryNames': [ 'libucrt.lib' ],
-          },
-        },
-      },
-      'Debug': {
-        'msvs_settings': {
-          'VCLinkerTool': {
-            'AdditionalDependencies': [ 'ucrtd.lib' ],
-            'IgnoreDefaultLibraryNames': [ 'libucrtd.lib' ],
-          },
-        },
-      },
-    },
-    # Link the Spectre-mitigated MSVC CRT (BA2024). BinSkim flags the static CRT
-    # objects (libcmt/libcpmt/libvcruntime) -- not our clang-cl code -- as lacking
-    # Spectre mitigation, and clang-cl does not auto-link the Spectre CRT the way
-    # cl/link does. Prepending lib\spectre\<arch> makes the linker pick the
-    # mitigated variants of the same-named CRT libs. Needs the VS
-    # "C++ Spectre-mitigated libs" component (present on the CI pool).
+    # Hybrid CRT + Spectre-mitigated static CRT apply to desktop/Win32 builds.
+    # UWP builds (build_v8jsi_uwp==1) link the dynamic Store CRT (/MD or /MDd)
+    # against lib\*\store in src/legacy/v8jsi_legacy.gyp instead.
     'conditions': [
+      ['build_v8jsi_uwp!=1', {
+        'configurations': {
+          'Release': {
+            'msvs_settings': {
+              'VCLinkerTool': {
+                'AdditionalDependencies': [ 'ucrt.lib' ],
+                # GYP wants the MSVS-side name `IgnoreDefaultLibraryNames`. The
+                # MSBuild-side name `IgnoreSpecificDefaultLibraries` is silently
+                # dropped by GYP's MSVSSettings.py emit pass -- linker then sees
+                # both libucrt.lib and ucrt.lib and fails with duplicate symbols.
+                'IgnoreDefaultLibraryNames': [ 'libucrt.lib' ],
+              },
+            },
+          },
+          'Debug': {
+            'msvs_settings': {
+              'VCLinkerTool': {
+                'AdditionalDependencies': [ 'ucrtd.lib' ],
+                'IgnoreDefaultLibraryNames': [ 'libucrtd.lib' ],
+              },
+            },
+          },
+        },
+      }],
       ['target_arch=="x64"', {
         'msvs_settings': {
           'VCLinkerTool': {
             'AdditionalOptions': [ '/CETCOMPAT' ],
+          },
+        },
+      }],
+      ['target_arch=="x64" and build_v8jsi_uwp!=1', {
+        'msvs_settings': {
+          'VCLinkerTool': {
             'AdditionalLibraryDirectories': [ '$(VCToolsInstallDir)lib\\spectre\\x64' ],
           },
         },
       }],
-      ['target_arch=="ia32"', {
+      ['target_arch=="ia32" and build_v8jsi_uwp!=1', {
         'msvs_settings': {
           'VCLinkerTool': {
             'AdditionalLibraryDirectories': [ '$(VCToolsInstallDir)lib\\spectre\\x86' ],
           },
         },
       }],
-      ['target_arch=="arm64"', {
+      ['target_arch=="arm64" and build_v8jsi_uwp!=1', {
         'msvs_settings': {
           'VCLinkerTool': {
             'AdditionalLibraryDirectories': [ '$(VCToolsInstallDir)lib\\spectre\\arm64' ],

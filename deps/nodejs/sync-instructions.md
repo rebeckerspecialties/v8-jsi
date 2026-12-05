@@ -157,6 +157,24 @@ the API, compiler phase, or default that our patch originally extended.
   (`deps/crates/vendor/*/Cargo.lock`) are pruned (see `.syncignore`): they pin
   each crate's own dev/test graph, and Cargo builds `node_crates` from
   `deps/crates/Cargo.lock` only.
+- **UWP legacy v8jsi (`v8jsiuwp` / `--build-v8jsi-uwp`):** `vcbuild.bat`,
+  `configure.py`, `common.gypi`, and `tools/v8_gypfiles/v8.gyp` support an
+  opt-in `build_v8jsi_uwp==1` mode (implies `build_v8jsi_legacy==1`, sets
+  `force_dynamic_crt=1`, defines `WINAPI_FAMILY=WINAPI_FAMILY_APP` on V8
+  targets, and links `WindowsApp.lib` instead of desktop libraries). Seven V8
+  Windows platform files (`src/base/platform/{platform-win32,time,semaphore}.cc`,
+  `src/base/debug/stack_trace_win.cc`, `src/libsampler/sampler.cc`,
+  `src/trap-handler/handler-outside-win.cc`,
+  `src/diagnostics/unwinding-info-win64.cc`) guard desktop-only APIs behind
+  `WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)` and use UWP `*FromApp` /
+  `WindowsApp.lib` equivalents (`VirtualAlloc2FromApp`, `VirtualProtectFromApp`,
+  `CreateFileMappingFromApp`, `MapViewOfFileFromApp`, `MapViewOfFile3FromApp`,
+  `Fls*`, `GetTickCount64`, `GetSystemTimePreciseAsFileTime`, `CreateFile2`,
+  `CreateSemaphoreExW`, `WaitForSingleObjectEx`), and `tools/v8_gypfiles/toolchain.gypi`
+  plus four Abseil files (`absl/base/internal/{low_level_alloc,poison,sysinfo}.cc`
+  and `absl/time/internal/cctz/src/time_zone_name_win.cc`) propagate
+  `WINAPI_FAMILY=WINAPI_FAMILY_APP` and avoid desktop-only `VirtualAlloc`/
+  `LoadLibraryW`/`dbghelp.lib` references. Non-UWP builds are unaffected.
 
 ## When to call human
 

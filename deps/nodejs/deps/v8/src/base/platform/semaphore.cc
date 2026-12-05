@@ -109,7 +109,12 @@ bool Semaphore::WaitFor(const TimeDelta& rel_time) {
 
 Semaphore::Semaphore(int count) {
   DCHECK_GE(count, 0);
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  native_handle_ = ::CreateSemaphoreExW(nullptr, count, 0x7FFFFFFF, nullptr, 0,
+                                        SEMAPHORE_ALL_ACCESS);
+#else
   native_handle_ = ::CreateSemaphoreA(nullptr, count, 0x7FFFFFFF, nullptr);
+#endif
   DCHECK_NOT_NULL(native_handle_);
 }
 
@@ -129,7 +134,11 @@ void Semaphore::Signal() {
 
 
 void Semaphore::Wait() {
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+  DWORD result = WaitForSingleObjectEx(native_handle_, INFINITE, FALSE);
+#else
   DWORD result = WaitForSingleObject(native_handle_, INFINITE);
+#endif
   DCHECK(result == WAIT_OBJECT_0);
   USE(result);
 }
@@ -141,15 +150,23 @@ bool Semaphore::WaitFor(const TimeDelta& rel_time) {
   while (true) {
     int64_t msec = (end - now).InMilliseconds();
     if (msec >= static_cast<int64_t>(INFINITE)) {
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+      DWORD result = WaitForSingleObjectEx(native_handle_, INFINITE - 1, FALSE);
+#else
       DWORD result = WaitForSingleObject(native_handle_, INFINITE - 1);
+#endif
       if (result == WAIT_OBJECT_0) {
         return true;
       }
       DCHECK(result == WAIT_TIMEOUT);
       now = TimeTicks::Now();
     } else {
-      DWORD result = WaitForSingleObject(
-          native_handle_, (msec < 0) ? 0 : static_cast<DWORD>(msec));
+      DWORD timeout = (msec < 0) ? 0 : static_cast<DWORD>(msec);
+#if defined(WINAPI_FAMILY) && !WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+      DWORD result = WaitForSingleObjectEx(native_handle_, timeout, FALSE);
+#else
+      DWORD result = WaitForSingleObject(native_handle_, timeout);
+#endif
       if (result == WAIT_TIMEOUT) {
         return false;
       }

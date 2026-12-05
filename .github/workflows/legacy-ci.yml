@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - legacy-hotpath-hardening
+      - uwp-legacy-v8-146
   pull_request:
     branches:
       - main
@@ -33,8 +34,6 @@ jobs:
         include:
           - platform: x64
             configuration: release
-          - platform: x64
-            configuration: debug
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,4 +52,66 @@ jobs:
       - name: Stage legacy payload
         shell: pwsh
         run: |
-          node scripts/legacy-build.ts --no-build --stage "out\legacy\stage\${{ matrix.platform }}-${{ matrix.configuration }}" --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+          node scripts/legacy-build.ts --no-build --stage "out\legacy\stage\win32-${{ matrix.platform }}-${{ matrix.configuration }}" --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+
+  uwp-legacy:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            configuration: release
+            run_tests: true
+            run_smoke: true
+            pack_diag: true
+          - platform: x86
+            configuration: release
+            run_tests: true
+            run_smoke: true
+            pack_diag: false
+          - platform: arm64
+            configuration: release
+            run_tests: false
+            run_smoke: false
+            pack_diag: false
+          - platform: x64
+            configuration: debug
+            run_tests: false
+            run_smoke: false
+            pack_diag: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build UWP legacy v8jsi.dll (${{ matrix.platform }} ${{ matrix.configuration }})
+        shell: pwsh
+        run: |
+          node scripts/legacy-build.ts --app-platform uwp --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+      - name: Check (and test) UWP legacy v8jsi.dll (${{ matrix.platform }} ${{ matrix.configuration }})
+        shell: pwsh
+        run: |
+          if ('${{ matrix.run_tests }}' -eq 'true') {
+            node scripts/legacy-build.ts --app-platform uwp --no-build --test --check --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+          } else {
+            node scripts/legacy-build.ts --app-platform uwp --no-build --check --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+          }
+      - name: Stage UWP legacy payload
+        shell: pwsh
+        run: |
+          node scripts/legacy-build.ts --app-platform uwp --no-build --stage "out\legacy\stage\uwp-${{ matrix.platform }}-${{ matrix.configuration }}" --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+      - name: Run real AppContainer smoke test (with and without codeGeneration)
+        if: matrix.run_smoke
+        shell: pwsh
+        run: |
+          $cfg = if ('${{ matrix.configuration }}' -eq 'release') { 'Release' } else { 'Debug' }
+          ./tests/legacy-acceptance/run-uwp-smoke.ps1 -StageDir "out\legacy\stage\uwp-${{ matrix.platform }}-${{ matrix.configuration }}" -Platform ${{ matrix.platform }} -Configuration $cfg
+      - name: Diagnostic-pack ReactNative.V8Jsi.Windows.UWP
+        if: matrix.pack_diag
+        shell: pwsh
+        run: |
+          node scripts/legacy-build.ts --app-platform uwp --pack "out\legacy\stage\uwp-${{ matrix.platform }}-${{ matrix.configuration }}" --output "out\legacy\pkg-uwp" --diagnostic-pack
