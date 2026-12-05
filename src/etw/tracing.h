@@ -14,6 +14,9 @@ TRACELOGGING_DECLARE_PROVIDER(g_hV8JSIRuntimeTraceLoggingProvider);
 TRACELOGGING_DECLARE_PROVIDER(g_hV8JSIInspectorTraceLoggingProvider);
 
 // Ref: https://docs.microsoft.com/en-us/windows-hardware/drivers/devtest/tracelogging-examples
+#define TRACEV8RUNTIME_ENABLED(level) \
+  TraceLoggingProviderEnabled(g_hV8JSIRuntimeTraceLoggingProvider, (level), 0)
+
 #define TRACEV8RUNTIME_VERBOSE(eventName, ...) \
   TraceLoggingWrite(                           \
       g_hV8JSIRuntimeTraceLoggingProvider, eventName, TraceLoggingLevel(TRACE_LEVEL_VERBOSE), __VA_ARGS__);
@@ -55,6 +58,7 @@ void globalInitializeTracing();
 
 #else // WIN32
 
+#define TRACEV8RUNTIME_ENABLED(level) (false)
 #define TRACEV8RUNTIME_VERBOSE(eventName, ...)
 #define TRACEV8RUNTIME_WARNING(eventName, ...)
 #define TRACEV8RUNTIME_CRITICAL(eventName, ...)

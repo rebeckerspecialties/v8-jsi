@@ -1,0 +1,56 @@
+name: Legacy V8-JSI Windows CI
+
+on:
+  push:
+    branches:
+      - legacy-hotpath-hardening
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  ts-tests:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run legacy TypeScript tests
+        shell: pwsh
+        run: |
+          node --test scripts/legacy-checks.test.ts scripts/legacy-test-runner.test.ts scripts/legacy-package.test.ts scripts/legacy-targets.test.ts scripts/legacy-pipeline.test.ts
+
+  win32-legacy:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            configuration: release
+          - platform: x64
+            configuration: debug
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build legacy v8jsi.dll (win32 ${{ matrix.platform }} ${{ matrix.configuration }})
+        shell: pwsh
+        run: |
+          node scripts/legacy-build.ts --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+      - name: Test and check legacy v8jsi.dll (win32 ${{ matrix.platform }} ${{ matrix.configuration }})
+        shell: pwsh
+        run: |
+          node scripts/legacy-build.ts --no-build --test --check --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}
+      - name: Stage legacy payload
+        shell: pwsh
+        run: |
+          node scripts/legacy-build.ts --no-build --stage "out\legacy\stage\${{ matrix.platform }}-${{ matrix.configuration }}" --platform ${{ matrix.platform }} --configuration ${{ matrix.configuration }}

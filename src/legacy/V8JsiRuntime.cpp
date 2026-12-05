@@ -27,6 +27,7 @@ using namespace facebook;
 namespace v8runtime {
 
 thread_local std::weak_ptr<v8::Isolate> V8Runtime::tls_isolate_;
+thread_local const V8Runtime *V8Runtime::tls_entered_runtime_{nullptr};
 
 struct ContextEmbedderIndex {
   constexpr static int Runtime = 0;
@@ -420,7 +421,8 @@ void V8Runtime::createHostObjectConstructorPerContext() {
   // V8 14.6: indexed interceptors use the configuration overload.
   hostObjectTemplate->SetHandler(v8::IndexedPropertyHandlerConfiguration(
       HostObjectProxy::GetIndexed, HostObjectProxy::SetIndexed));
-  hostObjectTemplate->SetInternalFieldCount(1);
+  hostObjectTemplate->SetInternalFieldCount(2);
+  host_object_tag_.Reset(GetIsolate(), v8::External::New(GetIsolate(), this));
   host_object_constructor_.Reset(
       GetIsolate(), constructorForHostObjectTemplate->GetFunction(GetContextLocal()).ToLocalChecked());
 }
@@ -584,6 +586,7 @@ V8Runtime::~V8Runtime() {
       GetAndClearLastUnhandledPromiseRejection();
     }
 
+    host_object_tag_.Reset();
     host_object_constructor_.Reset();
     context_.Reset();
   }
@@ -627,7 +630,7 @@ jsi::Value V8Runtime::evaluateJavaScript(
 
   std::uint64_t hash{0};
   v8::Local<v8::String> sourceV8String = loadJavaScript(buffer, hash);
-  jsi::Value result = createValue(ExecuteString(sourceV8String, sourceURL, hash));
+  jsi::Value result = createValueInternal(GetIsolate(), ExecuteString(sourceV8String, sourceURL, hash));
 
   TRACEV8RUNTIME_VERBOSE("evaluateJavaScript", TraceLoggingString("end", "op"));
 
@@ -934,16 +937,16 @@ facebook::jsi::Value V8Runtime::evaluatePreparedJavaScript(
 
   if (!v8::ScriptCompiler::Compile(GetContextLocal(), &script_source, options).ToLocal(&script)) {
     ReportException(&try_catch);
-    return createValue(v8::Undefined(GetIsolate()));
+    return jsi::Value::undefined();
   } else {
     v8::Local<v8::Value> result;
     if (!script->Run(GetContextLocal()).ToLocal(&result)) {
       assert(try_catch.HasCaught());
       ReportException(&try_catch);
-      return createValue(v8::Undefined(GetIsolate()));
+      return jsi::Value::undefined();
     } else {
       assert(!try_catch.HasCaught());
-      return createValue(result);
+      return createValueInternal(GetIsolate(), result);
     }
   }
 }
@@ -982,33 +985,45 @@ void V8Runtime::ReportException(v8::TryCatch *try_catch) {
     // V8 doesn't actually capture the current callstack (as we're outside of scope when this gets called)
     // See also https://v8.dev/docs/stack-trace-api
     std::string stack = sstr.str();
-    if (stack.find("Maximum call stack size exceeded") == std::string::npos) {
+    if (stack.find("Maximum call stack size exceeded") == std::string::npos &&
+        ex_messages.find("Maximum call stack size exceeded") == std::string::npos) {
       auto err = jsi::JSError(*this, ex_messages);
 
-      err.value().getObject(*this).setProperty(*this, "stack", facebook::jsi::String::createFromUtf8(*this, stack));
+      // JSError(rt, msg) falls back to a String value if globalThis.Error fails or was clobbered.
+      if (err.value().isObject()) {
+        err.value().getObject(*this).setProperty(*this, "stack", facebook::jsi::String::createFromUtf8(*this, stack));
+      }
 
       // The "stack" includes the message in V8, but JSI tracks the message and the callstack as 2 separate properties
       // so let's strip it out The format of stack is "%ErrorType%: %Message%\n%Callstack%" where %Message% can
       // include newline characters as well.
       auto numNewLines = std::count(ex_messages.cbegin(), ex_messages.cend(), '\n');
       auto endOfMessage = stack.find("\n");
-      for (size_t j = 0; j < numNewLines; j++) {
+      for (size_t j = 0; j < numNewLines && endOfMessage != std::string::npos; j++) {
         endOfMessage = stack.find("\n", endOfMessage + 1);
       }
-      stack.erase(0, endOfMessage + 1);
+      if (endOfMessage != std::string::npos) {
+        stack.erase(0, endOfMessage + 1);
+      }
 
       err.setStack(stack);
       throw err;
     } else {
-      // If we're already in stack overflow, calling the Error constructor pushes it overboard
-      throw jsi::JSError(*this, ex_messages, stack);
+      // Already in stack overflow: preserve the original V8 RangeError directly
+      // without re-entering JS (avoids recursive Object/Error construction and
+      // exponential message growth while unwinding nested HostFunction frames).
+      v8::Local<v8::Value> rawException = try_catch->Exception();
+      throw jsi::JSError(
+          rawException.IsEmpty() ? jsi::Value::undefined() : createValueInternal(GetIsolate(), rawException),
+          ex_messages,
+          stack);
     }
   }
 }
 
 jsi::Object V8Runtime::global() {
   IsolateLocker isolate_locker(this);
-  return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), GetContextLocal()->Global()));
+  return make<jsi::Object>(V8PersistentValue::make(GetIsolate(), GetContextLocal()->Global()));
 }
 
 std::string V8Runtime::description() {
@@ -1029,8 +1044,8 @@ jsi::Runtime::PointerValue *V8Runtime::cloneString(const jsi::Runtime::PointerVa
   }
 
   IsolateLocker isolate_locker(this);
-  const V8StringValue *string = static_cast<const V8StringValue *>(pv);
-  return V8StringValue::make(GetIsolate(), string->get(GetIsolate()));
+  const V8PointerValueBase *val = static_cast<const V8PointerValueBase *>(pv);
+  return V8PersistentValue::make(GetIsolate(), val->get(GetIsolate()));
 }
 
 jsi::Runtime::PointerValue *V8Runtime::cloneObject(const jsi::Runtime::PointerValue *pv) {
@@ -1039,8 +1054,8 @@ jsi::Runtime::PointerValue *V8Runtime::cloneObject(const jsi::Runtime::PointerVa
   }
 
   IsolateLocker isolate_locker(this);
-  const V8ObjectValue *object = static_cast<const V8ObjectValue *>(pv);
-  return V8ObjectValue::make(GetIsolate(), object->get(GetIsolate()));
+  const V8PointerValueBase *val = static_cast<const V8PointerValueBase *>(pv);
+  return V8PersistentValue::make(GetIsolate(), val->get(GetIsolate()));
 }
 
 jsi::Runtime::PointerValue *V8Runtime::clonePropNameID(const jsi::Runtime::PointerValue *pv) {
@@ -1049,8 +1064,8 @@ jsi::Runtime::PointerValue *V8Runtime::clonePropNameID(const jsi::Runtime::Point
   }
 
   IsolateLocker isolate_locker(this);
-  const V8StringValue *string = static_cast<const V8StringValue *>(pv);
-  return V8StringValue::make(GetIsolate(), string->get(GetIsolate()));
+  const V8PointerValueBase *val = static_cast<const V8PointerValueBase *>(pv);
+  return V8PersistentValue::make(GetIsolate(), val->get(GetIsolate()));
 }
 
 jsi::Runtime::PointerValue *V8Runtime::cloneSymbol(const jsi::Runtime::PointerValue *pv) {
@@ -1059,8 +1074,8 @@ jsi::Runtime::PointerValue *V8Runtime::cloneSymbol(const jsi::Runtime::PointerVa
   }
 
   IsolateLocker isolate_locker(this);
-  const V8PointerValue<v8::Symbol> *symbol = static_cast<const V8PointerValue<v8::Symbol> *>(pv);
-  return V8PointerValue<v8::Symbol>::make(GetIsolate(), symbol->get(GetIsolate()));
+  const V8PointerValueBase *val = static_cast<const V8PointerValueBase *>(pv);
+  return V8PersistentValue::make(GetIsolate(), val->get(GetIsolate()));
 }
 
 #if JSI_VERSION >= 6
@@ -1070,36 +1085,43 @@ jsi::Runtime::PointerValue *V8Runtime::cloneBigInt(const jsi::Runtime::PointerVa
   }
 
   IsolateLocker isolate_locker(this);
-  const V8PointerValue<v8::BigInt> *bigInt = static_cast<const V8PointerValue<v8::BigInt> *>(pv);
-  return V8PointerValue<v8::BigInt>::make(GetIsolate(), bigInt->get(GetIsolate()));
+  const V8PointerValueBase *val = static_cast<const V8PointerValueBase *>(pv);
+  return V8PersistentValue::make(GetIsolate(), val->get(GetIsolate()));
 }
 #endif
 
 std::string V8Runtime::symbolToString(const jsi::Symbol &sym) {
   IsolateLocker isolate_locker(this);
-  return "Symbol(" +
-      JSStringToSTLString(GetIsolate(), v8::Local<v8::String>::Cast(symbolRef(sym)->Description(GetIsolate()))) + ")";
+  v8::Isolate *isolate = GetIsolate();
+  v8::Local<v8::Value> desc = symbolRef(sym)->Description(isolate);
+  if (desc->IsString()) {
+    return "Symbol(" + JSStringToSTLString(isolate, desc.As<v8::String>()) + ")";
+  }
+  return "Symbol()";
 }
 
 jsi::PropNameID V8Runtime::createPropNameIDFromAscii(const char *str, size_t length) {
+  if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("Property name length exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
   v8::Local<v8::String> v8String;
   if (!v8::String::NewFromOneByte(
            GetIsolate(),
-           reinterpret_cast<uint8_t *>(const_cast<char *>(str)),
-           v8::NewStringType::kNormal,
+           reinterpret_cast<const uint8_t *>(str),
+           v8::NewStringType::kInternalized,
            static_cast<int>(length))
            .ToLocal(&v8String)) {
-    std::stringstream strstream;
-    strstream << "Unable to create property id: " << str;
-    throw jsi::JSError(*this, strstream.str());
+    throw jsi::JSError(*this, "Unable to create property id");
   }
 
-  auto res = make<jsi::PropNameID>(V8StringValue::make(GetIsolate(), v8::Local<v8::String>::Cast(v8String)));
-  return res;
+  return make<jsi::PropNameID>(V8PersistentValue::make(GetIsolate(), v8String));
 }
 
 jsi::PropNameID V8Runtime::createPropNameIDFromUtf8(const uint8_t *utf8, size_t length) {
+  if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("Property name length exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
   v8::Local<v8::String> v8String;
   if (!v8::String::NewFromUtf8(
@@ -1108,17 +1130,17 @@ jsi::PropNameID V8Runtime::createPropNameIDFromUtf8(const uint8_t *utf8, size_t 
            v8::NewStringType::kInternalized,
            static_cast<int>(length))
            .ToLocal(&v8String)) {
-    std::stringstream strstream;
-    strstream << "Unable to create property id: " << utf8;
-    throw jsi::JSError(*this, strstream.str());
+    throw jsi::JSError(*this, "Unable to create property id");
   }
 
-  auto res = make<jsi::PropNameID>(V8StringValue::make(GetIsolate(), v8String));
-  return res;
+  return make<jsi::PropNameID>(V8PersistentValue::make(GetIsolate(), v8String));
 }
 
 #if JSI_VERSION >= 19
 jsi::PropNameID V8Runtime::createPropNameIDFromUtf16(const char16_t *utf16, size_t length) {
+  if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("Property name length exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
   v8::Local<v8::String> v8String;
   if (!v8::String::NewFromTwoByte(
@@ -1130,26 +1152,36 @@ jsi::PropNameID V8Runtime::createPropNameIDFromUtf16(const char16_t *utf16, size
     throw jsi::JSError(*this, "Unable to create UTF16 property id");
   }
 
-  auto res = make<jsi::PropNameID>(V8StringValue::make(GetIsolate(), v8String));
-  return res;
+  return make<jsi::PropNameID>(V8PersistentValue::make(GetIsolate(), v8String));
 }
 #endif
 
 jsi::PropNameID V8Runtime::createPropNameIDFromString(const jsi::String &str) {
   IsolateLocker isolate_locker(this);
-  return make<jsi::PropNameID>(V8StringValue::make(GetIsolate(), v8::Local<v8::String>::Cast(stringRef(str))));
+  return make<jsi::PropNameID>(V8PersistentValue::make(GetIsolate(), stringRef(str)));
 }
 
 #if JSI_VERSION >= 5
 jsi::PropNameID V8Runtime::createPropNameIDFromSymbol(const jsi::Symbol &sym) {
   IsolateLocker isolate_locker(this);
-  return make<jsi::PropNameID>(V8SymbolValue::make(GetIsolate(), v8::Local<v8::Symbol>::Cast(symbolRef(sym))));
+  return make<jsi::PropNameID>(V8PersistentValue::make(GetIsolate(), symbolRef(sym)));
 }
 #endif
 
 std::string V8Runtime::utf8(const jsi::PropNameID &sym) {
   IsolateLocker isolate_locker(this);
-  return JSStringToSTLString(GetIsolate(), v8::Local<v8::String>::Cast(valueRef(sym)));
+  v8::Isolate *isolate = GetIsolate();
+  v8::Local<v8::Value> val = valueRef(sym);
+  if (val->IsString()) {
+    return JSStringToSTLString(isolate, val.As<v8::String>());
+  }
+  if (val->IsSymbol()) {
+    v8::Local<v8::Value> desc = val.As<v8::Symbol>()->Description(isolate);
+    if (desc->IsString()) {
+      return JSStringToSTLString(isolate, desc.As<v8::String>());
+    }
+  }
+  return {};
 }
 
 bool V8Runtime::compare(const jsi::PropNameID &a, const jsi::PropNameID &b) {
@@ -1158,10 +1190,27 @@ bool V8Runtime::compare(const jsi::PropNameID &a, const jsi::PropNameID &b) {
 }
 
 jsi::String V8Runtime::createStringFromAscii(const char *str, size_t length) {
-  return this->createStringFromUtf8(reinterpret_cast<const uint8_t *>(str), length);
+  if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("String length exceeds maximum supported by V8");
+  }
+  IsolateLocker isolate_locker(this);
+  v8::Local<v8::String> v8string;
+  if (!v8::String::NewFromOneByte(
+           GetIsolate(),
+           reinterpret_cast<const uint8_t *>(str),
+           v8::NewStringType::kNormal,
+           static_cast<int>(length))
+           .ToLocal(&v8string)) {
+    throw jsi::JSError(*this, "V8 string creation failed.");
+  }
+
+  return make<jsi::String>(V8PersistentValue::make(GetIsolate(), v8string));
 }
 
 jsi::String V8Runtime::createStringFromUtf8(const uint8_t *str, size_t length) {
+  if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("String length exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
   v8::Local<v8::String> v8string;
   if (!v8::String::NewFromUtf8(
@@ -1170,12 +1219,14 @@ jsi::String V8Runtime::createStringFromUtf8(const uint8_t *str, size_t length) {
     throw jsi::JSError(*this, "V8 string creation failed.");
   }
 
-  jsi::String jsistr = make<jsi::String>(V8StringValue::make(GetIsolate(), v8string));
-  return jsistr;
+  return make<jsi::String>(V8PersistentValue::make(GetIsolate(), v8string));
 }
 
 #if JSI_VERSION >= 19
 jsi::String V8Runtime::createStringFromUtf16(const char16_t *utf16, size_t length) {
+  if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("String length exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
   v8::Local<v8::String> v8string;
   if (!v8::String::NewFromTwoByte(
@@ -1187,8 +1238,7 @@ jsi::String V8Runtime::createStringFromUtf16(const char16_t *utf16, size_t lengt
     throw jsi::JSError(*this, "V8 UTF-16 string creation failed.");
   }
 
-  jsi::String jsistr = make<jsi::String>(V8StringValue::make(GetIsolate(), v8string));
-  return jsistr;
+  return make<jsi::String>(V8PersistentValue::make(GetIsolate(), v8string));
 }
 #endif
 
@@ -1199,25 +1249,26 @@ std::string V8Runtime::utf8(const jsi::String &str) {
 
 jsi::Object V8Runtime::createObject() {
   IsolateLocker isolate_locker(this);
-  return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), v8::Object::New(GetIsolate())));
+  return make<jsi::Object>(V8PersistentValue::make(GetIsolate(), v8::Object::New(GetIsolate())));
 }
 
 jsi::Object V8Runtime::createObject(std::shared_ptr<jsi::HostObject> hostobject) {
   IsolateLocker isolate_locker(this);
   ReleaseCollectedHostObjects();
+  v8::Isolate *isolate = GetIsolate();
   auto hostObjectProxy = std::make_unique<HostObjectProxy>(*this, hostobject);
   v8::Local<v8::Object> newObject;
-  if (!host_object_constructor_.Get(GetIsolate())->NewInstance(GetContextLocal()).ToLocal(&newObject)) {
+  if (!host_object_constructor_.Get(isolate)->NewInstance(GetContextLocal()).ToLocal(&newObject)) {
     throw jsi::JSError(*this, "HostObject construction failed!!");
   }
 
-  newObject->SetInternalField(
-      0, v8::Local<v8::External>::New(GetIsolate(), v8::External::New(GetIsolate(), hostObjectProxy.get())));
+  newObject->SetInternalField(0, v8::External::New(isolate, hostObjectProxy.get()));
+  newObject->SetInternalField(1, host_object_tag_.Get(isolate));
 
   AddHostObjectLifetimeTracker(
       std::make_unique<HostObjectLifetimeTracker>(*this, newObject, std::move(hostObjectProxy)));
 
-  return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), newObject));
+  return make<jsi::Object>(V8PersistentValue::make(isolate, newObject));
 }
 
 std::shared_ptr<jsi::HostObject> V8Runtime::getHostObject(const jsi::Object &obj) {
@@ -1230,30 +1281,57 @@ std::shared_ptr<jsi::HostObject> V8Runtime::getHostObject(const jsi::Object &obj
 
 jsi::Value V8Runtime::getProperty(const jsi::Object &obj, const jsi::String &name) {
   IsolateLocker isolate_locker(this);
-  return createValue(objectRef(obj)->Get(GetContextLocal(), stringRef(name)).ToLocalChecked());
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
+  v8::Local<v8::Value> result;
+  if (!objectRef(obj)->Get(GetContextLocal(), stringRef(name)).ToLocal(&result)) {
+    if (trycatch.HasCaught()) {
+      ReportException(&trycatch);
+    }
+    throw jsi::JSError(*this, "V8Runtime::getProperty failed.");
+  }
+  return createValueInternal(isolate, result);
 }
 
 jsi::Value V8Runtime::getProperty(const jsi::Object &obj, const jsi::PropNameID &name) {
   IsolateLocker isolate_locker(this);
-  v8::MaybeLocal<v8::Value> result = objectRef(obj)->Get(GetContextLocal(), valueRef(name));
-  if (result.IsEmpty())
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
+  v8::Local<v8::Value> result;
+  if (!objectRef(obj)->Get(GetContextLocal(), valueRef(name)).ToLocal(&result)) {
+    if (trycatch.HasCaught()) {
+      ReportException(&trycatch);
+    }
     throw jsi::JSError(*this, "V8Runtime::getProperty failed.");
-  return createValue(result.ToLocalChecked());
+  }
+  return createValueInternal(isolate, result);
 }
 
 bool V8Runtime::hasProperty(const jsi::Object &obj, const jsi::String &name) {
   IsolateLocker isolate_locker(this);
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
   v8::Maybe<bool> result = objectRef(obj)->Has(GetContextLocal(), stringRef(name));
-  if (result.IsNothing())
+  if (result.IsNothing()) {
+    if (trycatch.HasCaught()) {
+      ReportException(&trycatch);
+    }
     throw jsi::JSError(*this, "V8Runtime::hasPropertyValue failed.");
+  }
   return result.FromJust();
 }
 
 bool V8Runtime::hasProperty(const jsi::Object &obj, const jsi::PropNameID &name) {
   IsolateLocker isolate_locker(this);
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
   v8::Maybe<bool> result = objectRef(obj)->Has(GetContextLocal(), valueRef(name));
-  if (result.IsNothing())
+  if (result.IsNothing()) {
+    if (trycatch.HasCaught()) {
+      ReportException(&trycatch);
+    }
     throw jsi::JSError(*this, "V8Runtime::hasPropertyValue failed.");
+  }
   return result.FromJust();
 }
 
@@ -1262,16 +1340,30 @@ void V8Runtime::setPropertyValue(
     const jsi::PropNameID &name,
     const jsi::Value &value) {
   IsolateLocker isolate_locker(this);
-  v8::Maybe<bool> result = objectRef(object)->Set(GetContextLocal(), valueRef(name), valueReference(value));
-  if (!result.FromMaybe(false))
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
+  v8::Maybe<bool> result =
+      objectRef(object)->Set(GetContextLocal(), valueRef(name), valueReferenceInternal(isolate, value));
+  if (trycatch.HasCaught()) {
+    ReportException(&trycatch);
+  }
+  if (!result.FromMaybe(false)) {
     throw jsi::JSError(*this, "V8Runtime::setPropertyValue failed.");
+  }
 }
 
 void V8Runtime::setPropertyValue(JSI_CONST_10 jsi::Object &object, const jsi::String &name, const jsi::Value &value) {
   IsolateLocker isolate_locker(this);
-  v8::Maybe<bool> result = objectRef(object)->Set(GetContextLocal(), stringRef(name), valueReference(value));
-  if (!result.FromMaybe(false))
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
+  v8::Maybe<bool> result =
+      objectRef(object)->Set(GetContextLocal(), stringRef(name), valueReferenceInternal(isolate, value));
+  if (trycatch.HasCaught()) {
+    ReportException(&trycatch);
+  }
+  if (!result.FromMaybe(false)) {
     throw jsi::JSError(*this, "V8Runtime::setPropertyValue failed.");
+  }
 }
 
 bool V8Runtime::isArray(const jsi::Object &obj) const {
@@ -1301,24 +1393,26 @@ bool V8Runtime::isFunction(const jsi::Object &obj) const {
 
 bool V8Runtime::isHostObject(const jsi::Object &obj) const {
   IsolateLocker isolate_locker(this);
-  if (objectRef(obj)->InternalFieldCount() < 1) {
+  v8::Local<v8::Object> v8Obj = objectRef(obj);
+  if (v8Obj->InternalFieldCount() != 2) {
     return false;
   }
 
-  auto internalFieldRef = objectRef(obj)->GetInternalField(0).As<v8::Value>();
-  if (internalFieldRef.IsEmpty()) {
+  v8::Local<v8::Data> tagData = v8Obj->GetInternalField(1);
+  if (tagData.IsEmpty() || !tagData->IsValue()) {
+    return false;
+  }
+  v8::Local<v8::Value> tagVal = tagData.As<v8::Value>();
+  if (!tagVal->IsExternal() || tagVal.As<v8::External>()->Value() != this) {
     return false;
   }
 
-  v8::Local<v8::External> internalField = v8::Local<v8::External>::Cast(internalFieldRef);
-  if (!internalField->Value()) {
+  v8::Local<v8::Data> proxyData = v8Obj->GetInternalField(0);
+  if (proxyData.IsEmpty() || !proxyData->IsValue()) {
     return false;
   }
-
-  HostObjectProxy *hostObjectProxy = reinterpret_cast<HostObjectProxy *>(internalField->Value());
-
-  return host_object_lifetime_tracker_list_.any_of(
-      [hostObjectProxy](const HostObjectLifetimeTracker &tracker) { return tracker.IsEqual(hostObjectProxy); });
+  v8::Local<v8::Value> proxyVal = proxyData.As<v8::Value>();
+  return proxyVal->IsExternal() && proxyVal.As<v8::External>()->Value() != nullptr;
 }
 
 // Very expensive
@@ -1332,7 +1426,7 @@ jsi::Array V8Runtime::getPropertyNames(const jsi::Object &obj) {
                                            v8::IndexFilter::kIncludeIndices,
                                            v8::KeyConversionMode::kConvertToString)
                                        .ToLocalChecked();
-  return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), propNames)).getArray(*this);
+  return make<jsi::Object>(V8PersistentValue::make(GetIsolate(), propNames)).getArray(*this);
 }
 
 jsi::WeakObject V8Runtime::createWeakObject(const jsi::Object &obj) {
@@ -1343,18 +1437,23 @@ jsi::WeakObject V8Runtime::createWeakObject(const jsi::Object &obj) {
 jsi::Value V8Runtime::lockWeakObject(JSI_NO_CONST_3 JSI_CONST_10 jsi::WeakObject &weakObj) {
   IsolateLocker isolate_locker(this);
 
+  v8::Isolate *isolate = GetIsolate();
   const V8WeakObjectValue *v8WeakObject = static_cast<const V8WeakObjectValue *>(getPointerValue(weakObj));
-  v8::Local<v8::Object> obj = v8WeakObject->get(GetIsolate());
+  v8::Local<v8::Object> obj = v8WeakObject->get(isolate);
 
   if (!obj.IsEmpty())
-    return createValue(obj);
+    return createValueInternal(isolate, obj);
 
   return jsi::Value();
 }
 
 jsi::Array V8Runtime::createArray(size_t length) {
+  if (length > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("Array length exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
-  return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), v8::Array::New(GetIsolate(), static_cast<int>(length))))
+  return make<jsi::Object>(
+             V8PersistentValue::make(GetIsolate(), v8::Array::New(GetIsolate(), static_cast<int>(length))))
       .getArray(*this);
 }
 
@@ -1365,15 +1464,35 @@ size_t V8Runtime::size(const jsi::Array &arr) {
 }
 
 jsi::Value V8Runtime::getValueAtIndex(const jsi::Array &arr, size_t i) {
+  if (i > std::numeric_limits<uint32_t>::max()) {
+    throw makeJSINativeException("Array index out of range");
+  }
   IsolateLocker isolate_locker(this);
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
   v8::Local<v8::Array> array = v8::Local<v8::Array>::Cast(objectRef(arr));
-  return createValue(array->Get(GetContextLocal(), static_cast<uint32_t>(i)).ToLocalChecked());
+  v8::Local<v8::Value> result;
+  if (!array->Get(GetContextLocal(), static_cast<uint32_t>(i)).ToLocal(&result)) {
+    if (trycatch.HasCaught()) {
+      ReportException(&trycatch);
+    }
+    throw jsi::JSError(*this, "V8Runtime::getValueAtIndex failed.");
+  }
+  return createValueInternal(isolate, result);
 }
 
 void V8Runtime::setValueAtIndexImpl(JSI_CONST_10 jsi::Array &arr, size_t i, const jsi::Value &value) {
+  if (i > std::numeric_limits<uint32_t>::max()) {
+    throw makeJSINativeException("Array index out of range");
+  }
   IsolateLocker isolate_locker(this);
+  v8::Isolate *isolate = GetIsolate();
+  v8::TryCatch trycatch(isolate);
   v8::Local<v8::Array> array = v8::Local<v8::Array>::Cast(objectRef(arr));
-  array->Set(GetContextLocal(), static_cast<uint32_t>(i), valueReference(value));
+  (void)array->Set(GetContextLocal(), static_cast<uint32_t>(i), valueReferenceInternal(isolate, value));
+  if (trycatch.HasCaught()) {
+    ReportException(&trycatch);
+  }
 }
 
 jsi::Function V8Runtime::createFunctionFromHostFunction(
@@ -1383,24 +1502,28 @@ jsi::Function V8Runtime::createFunctionFromHostFunction(
   IsolateLocker isolate_locker(this);
   ReleaseCollectedHostObjects();
 
+  v8::Isolate *isolate = GetIsolate();
   auto hostFunctionProxy = std::make_unique<HostFunctionProxy>(*this, std::move(func));
 
   v8::Local<v8::Function> newFunction;
   if (!v8::Function::New(
            GetContextLocal(),
            HostFunctionProxy::HostFunctionCallback,
-           v8::Local<v8::External>::New(GetIsolate(), v8::External::New(GetIsolate(), hostFunctionProxy.get())),
+           v8::External::New(isolate, hostFunctionProxy.get()),
            paramCount)
            .ToLocal(&newFunction)) {
     throw jsi::JSError(*this, "Creation of HostFunction failed.");
   }
 
-  newFunction->SetName(v8::Local<v8::String>::Cast(valueRef(name)));
+  v8::Local<v8::Value> nameVal = valueRef(name);
+  if (nameVal->IsString()) {
+    newFunction->SetName(nameVal.As<v8::String>());
+  }
 
   AddHostObjectLifetimeTracker(
       std::make_unique<HostObjectLifetimeTracker>(*this, newFunction, std::move(hostFunctionProxy)));
 
-  return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), newFunction)).getFunction(*this);
+  return make<jsi::Object>(V8PersistentValue::make(isolate, newFunction)).getFunction(*this);
 }
 
 bool V8Runtime::isHostFunction(const jsi::Function &obj) const {
@@ -1415,25 +1538,19 @@ jsi::HostFunctionType &V8Runtime::getHostFunction(const jsi::Function &obj) {
 #if JSI_VERSION >= 18
 jsi::Object V8Runtime::createObjectWithPrototype(const jsi::Value &prototype) {
   IsolateLocker isolate_locker(this);
+  v8::Isolate *isolate = GetIsolate();
   return make<jsi::Object>(
-      V8ObjectValue::make(GetIsolate(), v8::Object::New(GetIsolate(), valueReference(prototype), nullptr, nullptr, 0)));
+      V8PersistentValue::make(isolate, v8::Object::New(isolate, valueReferenceInternal(isolate, prototype), nullptr, nullptr, 0)));
 }
 #endif
 
 namespace {
 std::string getFunctionName(v8::Isolate *isolate, v8::Local<v8::Function> func) {
   std::string functionNameStr;
-  v8::Local<v8::String> functionNameV8Str = v8::Local<v8::String>::Cast(func->GetName());
-  int functionNameLength = functionNameV8Str->Utf8LengthV2(isolate);
-  if (functionNameLength > 0) {
-    functionNameStr.resize(functionNameLength);
-    // V8 14.6: capacity excludes the terminator.
-    functionNameV8Str->WriteUtf8V2(isolate, functionNameStr.data(), functionNameStr.size());
-  }
-
-  if (functionNameV8Str.IsEmpty()) {
-    functionNameV8Str = v8::Local<v8::String>::Cast(func->GetInferredName());
-    functionNameLength = functionNameV8Str->Utf8LengthV2(isolate);
+  v8::Local<v8::Value> nameVal = func->GetName();
+  if (!nameVal.IsEmpty() && nameVal->IsString()) {
+    v8::Local<v8::String> functionNameV8Str = nameVal.As<v8::String>();
+    size_t functionNameLength = functionNameV8Str->Utf8LengthV2(isolate);
     if (functionNameLength > 0) {
       functionNameStr.resize(functionNameLength);
       // V8 14.6: capacity excludes the terminator.
@@ -1441,90 +1558,145 @@ std::string getFunctionName(v8::Isolate *isolate, v8::Local<v8::Function> func) 
     }
   }
 
-  if (functionNameV8Str.IsEmpty()) {
+  if (functionNameStr.empty()) {
+    v8::Local<v8::Value> inferredVal = func->GetInferredName();
+    if (!inferredVal.IsEmpty() && inferredVal->IsString()) {
+      v8::Local<v8::String> functionNameV8Str = inferredVal.As<v8::String>();
+      size_t functionNameLength = functionNameV8Str->Utf8LengthV2(isolate);
+      if (functionNameLength > 0) {
+        functionNameStr.resize(functionNameLength);
+        // V8 14.6: capacity excludes the terminator.
+        functionNameV8Str->WriteUtf8V2(isolate, functionNameStr.data(), functionNameStr.size());
+      }
+    }
+  }
+
+  if (functionNameStr.empty()) {
     functionNameStr = "<anonymous>";
   }
 
   return functionNameStr;
 }
+
+struct CallDepthGuard {
+  size_t &depth;
+  explicit CallDepthGuard(size_t &d) noexcept : depth(d) {
+    ++depth;
+  }
+  ~CallDepthGuard() {
+    --depth;
+  }
+};
 } // namespace
 
 jsi::Value
 V8Runtime::call(const jsi::Function &jsiFunc, const jsi::Value &jsThis, const jsi::Value *args, size_t count) {
+  if (count > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("Argument count exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
+  v8::Isolate *isolate = GetIsolate();
   v8::Local<v8::Function> func = v8::Local<v8::Function>::Cast(objectRef(jsiFunc));
 
-  // TODO: This may be a bit costly when there are large number of JS function
-  // calls from native. Evaluate !
-  std::string functionName = getFunctionName(GetIsolate(), func);
-
-  thread_local static uint8_t callCookie = 0;
-  if (callCookie > 0) {
-    TRACEV8RUNTIME_WARNING(
-        "CallFunctionNested",
-        TraceLoggingString(functionName.c_str(), "name"),
-        TraceLoggingString("Nested calls to JavaScript functions can be problematic !", "message"));
+  thread_local size_t callDepth = 0;
+  const bool traceVerbose = TRACEV8RUNTIME_ENABLED(TRACE_LEVEL_VERBOSE);
+  const bool traceNested = callDepth > 0 && TRACEV8RUNTIME_ENABLED(TRACE_LEVEL_WARNING);
+  std::string functionName;
+  if (traceVerbose || traceNested) {
+    functionName = getFunctionName(isolate, func);
+    if (traceNested) {
+      TRACEV8RUNTIME_WARNING(
+          "CallFunctionNested",
+          TraceLoggingString(functionName.c_str(), "name"),
+          TraceLoggingString("Nested calls to JavaScript functions can be problematic !", "message"));
+    }
+    if (traceVerbose) {
+      TRACEV8RUNTIME_VERBOSE(
+          "CallFunction", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("start", "op"));
+    }
   }
-  callCookie++;
+  CallDepthGuard depthGuard(callDepth);
 
-  TRACEV8RUNTIME_VERBOSE(
-      "CallFunction", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("start", "op"));
-
-  std::vector<v8::Local<v8::Value>> argv;
+  constexpr size_t kStackArgsCount = 8;
+  v8::Local<v8::Value> stackArgv[kStackArgsCount];
+  std::unique_ptr<v8::Local<v8::Value>[]> heapArgv;
+  v8::Local<v8::Value> *argv = stackArgv;
+  if (count > kStackArgsCount) {
+    heapArgv = std::make_unique<v8::Local<v8::Value>[]>(count);
+    argv = heapArgv.get();
+  }
   for (size_t i = 0; i < count; i++) {
-    argv.push_back(valueReference(args[i]));
+    argv[i] = valueReferenceInternal(isolate, args[i]);
   }
 
-  v8::TryCatch trycatch(GetIsolate());
-  v8::MaybeLocal<v8::Value> result =
-      func->Call(GetContextLocal(), valueReference(jsThis), static_cast<int>(count), argv.data());
+  v8::TryCatch trycatch(isolate);
+  v8::MaybeLocal<v8::Value> result = func->Call(
+      GetContextLocal(), valueReferenceInternal(isolate, jsThis), static_cast<int>(count), argv);
 
   if (trycatch.HasCaught()) {
     ReportException(&trycatch);
   }
 
-  TRACEV8RUNTIME_VERBOSE(
-      "CallFunction", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("end", "op"));
-
-  callCookie--;
-
-  // Call can return
-  if (result.IsEmpty()) {
-    return createValue(v8::Undefined(GetIsolate()));
-  } else {
-    return createValue(result.ToLocalChecked());
+  if (traceVerbose) {
+    TRACEV8RUNTIME_VERBOSE(
+        "CallFunction", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("end", "op"));
   }
+
+  // Call can return empty if terminated without an exception
+  v8::Local<v8::Value> localResult;
+  if (!result.ToLocal(&localResult)) {
+    return jsi::Value::undefined();
+  }
+  return createValueInternal(isolate, localResult);
 }
 
 jsi::Value V8Runtime::callAsConstructor(const jsi::Function &jsiFunc, const jsi::Value *args, size_t count) {
+  if (count > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("Argument count exceeds maximum supported by V8");
+  }
   IsolateLocker isolate_locker(this);
+  v8::Isolate *isolate = GetIsolate();
   v8::Local<v8::Function> func = v8::Local<v8::Function>::Cast(objectRef(jsiFunc));
 
-  // TODO: This may be a bit costly when there are large number of JS function
-  // calls from native. Evaluate !
-  std::string functionName = getFunctionName(GetIsolate(), func);
-  TRACEV8RUNTIME_VERBOSE(
-      "CallConstructor", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("start", "op"));
-
-  std::vector<v8::Local<v8::Value>> argv;
-  for (size_t i = 0; i < count; i++) {
-    argv.push_back(valueReference(args[i]));
+  const bool traceVerbose = TRACEV8RUNTIME_ENABLED(TRACE_LEVEL_VERBOSE);
+  std::string functionName;
+  if (traceVerbose) {
+    functionName = getFunctionName(isolate, func);
+    TRACEV8RUNTIME_VERBOSE(
+        "CallConstructor", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("start", "op"));
   }
 
-  v8::TryCatch trycatch(GetIsolate());
+  constexpr size_t kStackArgsCount = 8;
+  v8::Local<v8::Value> stackArgv[kStackArgsCount];
+  std::unique_ptr<v8::Local<v8::Value>[]> heapArgv;
+  v8::Local<v8::Value> *argv = stackArgv;
+  if (count > kStackArgsCount) {
+    heapArgv = std::make_unique<v8::Local<v8::Value>[]>(count);
+    argv = heapArgv.get();
+  }
+  for (size_t i = 0; i < count; i++) {
+    argv[i] = valueReferenceInternal(isolate, args[i]);
+  }
+
+  v8::TryCatch trycatch(isolate);
   v8::Local<v8::Object> newObject;
-  if (!func->NewInstance(GetContextLocal(), static_cast<int>(count), argv.data()).ToLocal(&newObject)) {
-    new jsi::JSError(*this, "Object construction failed!!");
+  if (!func->NewInstance(GetContextLocal(), static_cast<int>(count), argv).ToLocal(&newObject)) {
+    if (trycatch.HasCaught()) {
+      ReportException(&trycatch);
+    }
+    throw jsi::JSError(*this, "Object construction failed!!");
   }
 
   if (trycatch.HasCaught()) {
     ReportException(&trycatch);
   }
 
-  TRACEV8RUNTIME_VERBOSE(
-      "CallConstructor", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("end", "op"));
+  if (traceVerbose) {
+    TRACEV8RUNTIME_VERBOSE(
+        "CallConstructor", TraceLoggingString(functionName.c_str(), "name"), TraceLoggingString("end", "op"));
+  }
 
-  return createValue(newObject);
+  return createValueInternal(isolate, newObject);
 }
 
 bool V8Runtime::strictEquals(const jsi::String &a, const jsi::String &b) const {
@@ -1558,13 +1730,13 @@ bool V8Runtime::instanceOf(const jsi::Object &o, const jsi::Function &f) {
 void V8Runtime::setPrototypeOf(const jsi::Object &object, const jsi::Value &prototype) {
   IsolateLocker isolate_locker(this);
   // V8 14.6: prototype accessors use the V2 API.
-  objectRef(object)->SetPrototypeV2(GetContextLocal(), valueReference(prototype));
+  (void)objectRef(object)->SetPrototypeV2(GetContextLocal(), valueReferenceInternal(GetIsolate(), prototype));
 }
 
 jsi::Value V8Runtime::getPrototypeOf(const jsi::Object &object) {
   IsolateLocker isolate_locker(this);
   // V8 14.6: prototype accessors use the V2 API.
-  return createValue(objectRef(object)->GetPrototypeV2());
+  return createValueInternal(GetIsolate(), objectRef(object)->GetPrototypeV2());
 }
 #endif
 
@@ -1582,7 +1754,18 @@ std::u16string V8Runtime::utf16(const jsi::String &str) {
 
 std::u16string V8Runtime::utf16(const jsi::PropNameID &sym) {
   IsolateLocker isolate_locker(this);
-  return JSStringToStlU16String(GetIsolate(), v8::Local<v8::String>::Cast(valueRef(sym)));
+  v8::Isolate *isolate = GetIsolate();
+  v8::Local<v8::Value> val = valueRef(sym);
+  if (val->IsString()) {
+    return JSStringToStlU16String(isolate, val.As<v8::String>());
+  }
+  if (val->IsSymbol()) {
+    v8::Local<v8::Value> desc = val.As<v8::Symbol>()->Description(isolate);
+    if (desc->IsString()) {
+      return JSStringToStlU16String(isolate, desc.As<v8::String>());
+    }
+  }
+  return {};
 }
 #endif
 
@@ -1605,27 +1788,27 @@ void V8Runtime::getPropNameIdData(
 #if JSI_VERSION >= 8
 facebook::jsi::BigInt V8Runtime::createBigIntFromInt64(int64_t val) {
   IsolateLocker isolate_locker(this);
-  return make<facebook::jsi::BigInt>(
-      V8PointerValue<v8::BigInt>::make(GetIsolate(), v8::BigInt::New(GetIsolate(), val)));
+  v8::Isolate *isolate = GetIsolate();
+  return make<facebook::jsi::BigInt>(V8PersistentValue::make(isolate, v8::BigInt::New(isolate, val)));
 }
 
 facebook::jsi::BigInt V8Runtime::createBigIntFromUint64(uint64_t val) {
   IsolateLocker isolate_locker(this);
-  return make<facebook::jsi::BigInt>(
-      V8PointerValue<v8::BigInt>::make(GetIsolate(), v8::BigInt::NewFromUnsigned(GetIsolate(), val)));
+  v8::Isolate *isolate = GetIsolate();
+  return make<facebook::jsi::BigInt>(V8PersistentValue::make(isolate, v8::BigInt::NewFromUnsigned(isolate, val)));
 }
 
 bool V8Runtime::bigintIsInt64(const facebook::jsi::BigInt &val) {
   IsolateLocker isolate_locker(this);
   bool lossless{true};
-  uint64_t value = bigIntRef(val)->Int64Value(&lossless);
+  (void)bigIntRef(val)->Int64Value(&lossless);
   return lossless;
 }
 
 bool V8Runtime::bigintIsUint64(const facebook::jsi::BigInt &val) {
   IsolateLocker isolate_locker(this);
   bool lossless{true};
-  uint64_t value = bigIntRef(val)->Uint64Value(&lossless);
+  (void)bigIntRef(val)->Uint64Value(&lossless);
   return lossless;
 }
 
@@ -1644,24 +1827,12 @@ constexpr inline uint32_t maxCharsPerDigitInRadix(int32_t radix) {
   // With minNumBitsPerChar being the lower bound estimate of how many bits each
   // char can represent, the upper bound of how many chars "fit" in a bigint
   // digit is ceil(sizeofInBits(bigint digit) / minNumBitsPerChar).
-  uint32_t numCharsPerDigits = static_cast<uint32_t>(sizeof(uint64_t)) / (1 << minNumBitsPerChar);
-
-  return numCharsPerDigits;
-}
-
-// Return the high 32 bits of a 64 bit value.
-constexpr inline uint32_t Hi_32(uint64_t Value) {
-  return static_cast<uint32_t>(Value >> 32);
-}
-
-// Return the low 32 bits of a 64 bit value.
-constexpr inline uint32_t Lo_32(uint64_t Value) {
-  return static_cast<uint32_t>(Value);
+  return (static_cast<uint32_t>(sizeof(uint64_t) * 8) + minNumBitsPerChar - 1u) / minNumBitsPerChar;
 }
 
 // Make a 64-bit integer from a high / low pair of 32-bit integers.
 constexpr inline uint64_t Make_64(uint32_t High, uint32_t Low) {
-  return ((uint64_t)High << 32) | (uint64_t)Low;
+  return (static_cast<uint64_t>(High) << 32) | static_cast<uint64_t>(Low);
 }
 
 facebook::jsi::String V8Runtime::bigintToString(const facebook::jsi::BigInt &val, int radix) {
@@ -1670,80 +1841,65 @@ facebook::jsi::String V8Runtime::bigintToString(const facebook::jsi::BigInt &val
     throw makeJSINativeException("Invalid radix ", radix, " to BigInt.toString");
   }
 
+  v8::Isolate *isolate = GetIsolate();
   v8::Local<v8::BigInt> bigint = bigIntRef(val);
   int wordCount = bigint->WordCount();
   uint64_t stackWords[8]{};
   std::unique_ptr<uint64_t[]> heapWords;
   uint64_t *words = stackWords;
   if (wordCount > static_cast<int>(std::size(stackWords))) {
-    heapWords = std::unique_ptr<uint64_t[]>(new uint64_t[wordCount]);
+    heapWords = std::make_unique<uint64_t[]>(static_cast<size_t>(wordCount));
     words = heapWords.get();
   }
   int32_t signBit{};
   bigint->ToWordsArray(&signBit, &wordCount, words);
 
   if (wordCount == 0) {
-    return createStringFromAscii("0", 1);
+    v8::Local<v8::String> zero =
+        v8::String::NewFromOneByte(isolate, reinterpret_cast<const uint8_t *>("0"), v8::NewStringType::kNormal, 1)
+            .ToLocalChecked();
+    return make<jsi::String>(V8PersistentValue::make(isolate, zero));
   }
 
-  // avoid trashing the heap by pre-allocating the largest possible string
+  // Avoid thrashing the heap by pre-allocating the largest possible string
   // returned by this function. The "1" below is to account for a possible "-"
   // sign.
   std::string digits;
-  digits.reserve(1 + wordCount * maxCharsPerDigitInRadix(radix));
+  digits.reserve(1 + static_cast<size_t>(wordCount) * maxCharsPerDigitInRadix(radix));
 
   // Use 32-bit values for calculations to get 64-bit results.
-  // For the little-endian machines we just cast the words array.
+  // For little-endian machines we just cast the words array.
   // TODO: Add support for big-endian.
   uint32_t *halfWords = reinterpret_cast<uint32_t *>(words);
-  size_t count = wordCount * 2;
-  for (size_t i = count; i > 0 && halfWords[i - 1] == 0; --i) {
+  size_t count = static_cast<size_t>(wordCount) * 2;
+  while (count > 0 && halfWords[count - 1] == 0) {
     --count;
   }
 
-  uint32_t divisor = static_cast<uint32_t>(radix);
-  uint32_t remainder = 0;
+  const uint32_t divisor = static_cast<uint32_t>(radix);
   uint64_t word0 = words[0];
 
   do {
+    uint32_t remainder = 0;
     // We rewrite the halfWords array as we divide it by radix.
     if (count <= 2) {
-      remainder = word0 % divisor;
+      remainder = static_cast<uint32_t>(word0 % divisor);
       word0 = word0 / divisor;
     } else {
       for (size_t i = count; i > 0; --i) {
-        uint64_t partialDividend = Make_64(remainder, halfWords[i - 1]);
-        if (partialDividend == 0) {
-          halfWords[i] = 0;
-          remainder = 0;
-          if (i == count) {
-            if (--count == 2) {
-              word0 = words[0];
-            }
-          }
-        } else if (partialDividend < divisor) {
-          halfWords[i] = 0;
-          remainder = Lo_32(partialDividend);
-          if (i == count) {
-            if (--count == 2) {
-              word0 = words[0];
-            }
-          }
-        } else if (partialDividend == divisor) {
-          halfWords[i] = 1;
-          remainder = 0;
-        } else {
-          halfWords[i] = Lo_32(partialDividend / divisor);
-          remainder = Lo_32(partialDividend % divisor);
-        }
+        const uint64_t partialDividend = Make_64(remainder, halfWords[i - 1]);
+        halfWords[i - 1] = static_cast<uint32_t>(partialDividend / divisor);
+        remainder = static_cast<uint32_t>(partialDividend % divisor);
+      }
+      while (count > 2 && halfWords[count - 1] == 0) {
+        --count;
+      }
+      if (count <= 2) {
+        word0 = words[0];
       }
     }
 
-    if (remainder < 10) {
-      digits.push_back(static_cast<char>('0' + remainder));
-    } else {
-      digits.push_back(static_cast<char>('a' + remainder - 10));
-    }
+    digits.push_back(remainder < 10 ? static_cast<char>('0' + remainder) : static_cast<char>('a' + remainder - 10));
   } while (count > 2 || word0 != 0);
 
   if (signBit) {
@@ -1751,7 +1907,19 @@ facebook::jsi::String V8Runtime::bigintToString(const facebook::jsi::BigInt &val
   }
 
   std::reverse(digits.begin(), digits.end());
-  return createStringFromAscii(digits.data(), digits.size());
+  if (digits.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw makeJSINativeException("BigInt string length exceeds maximum supported by V8");
+  }
+  v8::Local<v8::String> v8string;
+  if (!v8::String::NewFromOneByte(
+           isolate,
+           reinterpret_cast<const uint8_t *>(digits.data()),
+           v8::NewStringType::kNormal,
+           static_cast<int>(digits.size()))
+           .ToLocal(&v8string)) {
+    throw jsi::JSError(*this, "V8 string creation failed.");
+  }
+  return make<jsi::String>(V8PersistentValue::make(isolate, v8string));
 }
 #endif
 
@@ -1849,34 +2017,91 @@ facebook::jsi::ArrayBuffer V8Runtime::createArrayBuffer(std::shared_ptr<facebook
     arrayBuffer->Detach(v8::Local<v8::Value>()).Check();
   }
 
-  return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), arrayBuffer)).getArrayBuffer(*this);
+  return make<jsi::Object>(V8PersistentValue::make(GetIsolate(), arrayBuffer)).getArrayBuffer(*this);
 }
 #endif
 
-jsi::Value V8Runtime::createValue(v8::Local<v8::Value> value) const {
-  IsolateLocker isolate_locker(this);
-  if (value->IsInt32()) {
-    return jsi::Value(value->Int32Value(GetContextLocal()).ToChecked());
+jsi::Value V8Runtime::createValueInternal(v8::Isolate *isolate, v8::Local<v8::Value> value) const {
+  if (value.IsEmpty()) {
+    return jsi::Value(nullptr);
   }
   if (value->IsNumber()) {
-    return jsi::Value(value->NumberValue(GetContextLocal()).ToChecked());
-  } else if (value->IsBoolean()) {
-    return jsi::Value(value->BooleanValue(GetIsolate()));
+    return jsi::Value(value.As<v8::Number>()->Value());
+  } else if (value->IsObject()) {
+    return make<jsi::Object>(V8PersistentValue::make(isolate, value));
   } else if (value->IsUndefined()) {
     return jsi::Value();
-  } else if (value.IsEmpty() || value->IsNull()) {
+  } else if (value->IsBoolean()) {
+    return jsi::Value(value.As<v8::Boolean>()->Value());
+  } else if (value->IsNull()) {
     return jsi::Value(nullptr);
   } else if (value->IsString()) {
-    // Note :: Non copy create
-    return make<jsi::String>(V8StringValue::make(GetIsolate(), v8::Local<v8::String>::Cast(value)));
-  } else if (value->IsObject()) {
-    return make<jsi::Object>(V8ObjectValue::make(GetIsolate(), v8::Local<v8::Object>::Cast(value)));
+    return make<jsi::String>(V8PersistentValue::make(isolate, value));
   } else if (value->IsSymbol()) {
-    return make<jsi::Symbol>(V8PointerValue<v8::Symbol>::make(GetIsolate(), v8::Local<v8::Symbol>::Cast(value)));
+    return make<jsi::Symbol>(V8PersistentValue::make(isolate, value));
 #if JSI_VERSION >= 6
   } else if (value->IsBigInt()) {
-    return make<jsi::BigInt>(V8PointerValue<v8::BigInt>::make(GetIsolate(), v8::Local<v8::BigInt>::Cast(value)));
+    return make<jsi::BigInt>(V8PersistentValue::make(isolate, value));
 #endif
+  } else {
+    // What are you?
+    std::abort();
+  }
+}
+
+jsi::Value V8Runtime::createLocalValue(v8::Local<v8::Value> value, V8LocalValue &slot) const {
+  if (value.IsEmpty()) {
+    return jsi::Value(nullptr);
+  }
+  if (value->IsNumber()) {
+    return jsi::Value(value.As<v8::Number>()->Value());
+  } else if (value->IsObject()) {
+    slot.reset(value);
+    return make<jsi::Object>(&slot);
+  } else if (value->IsUndefined()) {
+    return jsi::Value();
+  } else if (value->IsBoolean()) {
+    return jsi::Value(value.As<v8::Boolean>()->Value());
+  } else if (value->IsNull()) {
+    return jsi::Value(nullptr);
+  } else if (value->IsString()) {
+    slot.reset(value);
+    return make<jsi::String>(&slot);
+  } else if (value->IsSymbol()) {
+    slot.reset(value);
+    return make<jsi::Symbol>(&slot);
+#if JSI_VERSION >= 6
+  } else if (value->IsBigInt()) {
+    slot.reset(value);
+    return make<jsi::BigInt>(&slot);
+#endif
+  } else {
+    // What are you?
+    std::abort();
+  }
+}
+
+jsi::Value V8Runtime::createValue(v8::Local<v8::Value> value) const {
+  IsolateLocker isolate_locker(this);
+  return createValueInternal(GetIsolate(), value);
+}
+
+v8::Local<v8::Value> V8Runtime::valueReferenceInternal(v8::Isolate *isolate, const jsi::Value &value) const {
+  if (value.isNumber()) {
+    return v8::Number::New(isolate, value.getNumber());
+  } else if (value.isUndefined()) {
+    return v8::Undefined(isolate);
+  } else if (value.isNull()) {
+    return v8::Null(isolate);
+  } else if (value.isBool()) {
+    return v8::Boolean::New(isolate, value.getBool());
+  } else if (
+      value.isObject() || value.isString() || value.isSymbol()
+#if JSI_VERSION >= 6
+      || value.isBigInt()
+#endif
+  ) {
+    return static_cast<const V8PointerValueBase *>(getPointerValue(value))->get(isolate);
   } else {
     // What are you?
     std::abort();
@@ -1884,30 +2109,7 @@ jsi::Value V8Runtime::createValue(v8::Local<v8::Value> value) const {
 }
 
 v8::Local<v8::Value> V8Runtime::valueReference(const jsi::Value &value) {
-  v8::EscapableHandleScope handle_scope(GetIsolate());
-
-  if (value.isUndefined()) {
-    return handle_scope.Escape(v8::Undefined(GetIsolate()));
-  } else if (value.isNull()) {
-    return handle_scope.Escape(v8::Null(GetIsolate()));
-  } else if (value.isBool()) {
-    return handle_scope.Escape(v8::Boolean::New(GetIsolate(), value.getBool()));
-  } else if (value.isNumber()) {
-    return handle_scope.Escape(v8::Number::New(GetIsolate(), value.getNumber()));
-  } else if (value.isString()) {
-    return handle_scope.Escape(stringRef(value.asString(*this)));
-  } else if (value.isObject()) {
-    return handle_scope.Escape(objectRef(value.getObject(*this)));
-  } else if (value.isSymbol()) {
-    return handle_scope.Escape(symbolRef(value.getSymbol(*this)));
-#if JSI_VERSION >= 6
-  } else if (value.isBigInt()) {
-    return handle_scope.Escape(bigIntRef(value.getBigInt(*this)));
-#endif
-  } else {
-    // What are you?
-    std::abort();
-  }
+  return valueReferenceInternal(GetIsolate(), value);
 }
 
 // Adopted from Node.js code

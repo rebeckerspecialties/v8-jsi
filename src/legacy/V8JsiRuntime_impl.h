@@ -17,16 +17,16 @@
 #endif
 
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
-
-#include <cstdlib>
 
 #include "V8Instrumentation.h"
 
@@ -346,85 +346,167 @@ class V8Runtime : public facebook::jsi::Runtime {
     HostObjectLifetimeTracker *tail_{nullptr};
   };
 
+  class V8PointerValueBase : public PointerValue {
+   public:
+    v8::Local<v8::Value> get(v8::Isolate *isolate) const noexcept {
+      if (isLocal_) {
+        return local_;
+      }
+      return persistent_.Get(isolate);
+    }
+
+    template <typename T>
+    v8::Local<T> getAs(v8::Isolate *isolate) const noexcept {
+      return get(isolate).As<T>();
+    }
+
+   protected:
+    explicit V8PointerValueBase(v8::Local<v8::Value> local) noexcept : local_(local), isLocal_(true) {}
+    V8PointerValueBase(v8::Isolate *isolate, v8::Local<v8::Value> value) noexcept
+        : persistent_(isolate, value), isLocal_(false) {}
+    ~V8PointerValueBase() {
+      if (!isLocal_) {
+        persistent_.Reset();
+        persistent_.~Persistent();
+      }
+    }
+
+    union {
+      v8::Local<v8::Value> local_;
+      v8::Persistent<v8::Value> persistent_;
+    };
+    bool isLocal_;
+  };
+
+  class V8PersistentValue final : public V8PointerValueBase {
+   public:
+    static V8PersistentValue *make(v8::Isolate *isolate, v8::Local<v8::Value> value) {
+      return new V8PersistentValue(isolate, value);
+    }
+
+   private:
+    V8PersistentValue(v8::Isolate *isolate, v8::Local<v8::Value> value) noexcept
+        : V8PointerValueBase(isolate, value) {}
+
+    void invalidate() JSI_NOEXCEPT_15 override {
+      delete this;
+    }
+  };
+
+  class V8LocalValue final : public V8PointerValueBase {
+   public:
+    V8LocalValue() noexcept : V8PointerValueBase(v8::Local<v8::Value>()) {}
+    explicit V8LocalValue(v8::Local<v8::Value> local) noexcept : V8PointerValueBase(local) {}
+
+    void reset(v8::Local<v8::Value> local) noexcept {
+      local_ = local;
+    }
+
+   private:
+    void invalidate() JSI_NOEXCEPT_15 override {}
+  };
+
+  struct EnteredRuntimeGuard {
+    const V8Runtime *prev_;
+
+    EnteredRuntimeGuard(const V8Runtime *runtime, v8::Isolate *isolate) noexcept : prev_(tls_entered_runtime_) {
+      if ((!runtime->isolate_data_->enable_multi_thread_ || v8::Locker::IsLocked(isolate)) &&
+          V8Runtime::GetCurrent(isolate->GetCurrentContext()) == runtime) {
+        tls_entered_runtime_ = runtime;
+      } else {
+        tls_entered_runtime_ = nullptr;
+      }
+    }
+
+    ~EnteredRuntimeGuard() {
+      tls_entered_runtime_ = prev_;
+    }
+
+    EnteredRuntimeGuard(const EnteredRuntimeGuard &) = delete;
+    EnteredRuntimeGuard &operator=(const EnteredRuntimeGuard &) = delete;
+  };
+
+  static v8::Local<v8::String> makeSafeErrorString(v8::Isolate *isolate, const char *text) noexcept {
+    v8::Local<v8::String> message;
+    if (text && v8::String::NewFromUtf8(isolate, text, v8::NewStringType::kNormal).ToLocal(&message)) {
+      return message;
+    }
+    return v8::String::Empty(isolate);
+  }
+
   class HostObjectProxy : public IHostProxy {
    private:
-    static void GetInternal(const facebook::jsi::PropNameID &propId, const v8::PropertyCallbackInfo<v8::Value> &info) {
-      HostObjectProxy *hostObjectProxy = GetHostObjectProxy(info);
+    static void GetInternal(
+        HostObjectProxy *hostObjectProxy,
+        const facebook::jsi::PropNameID &propId,
+        const v8::PropertyCallbackInfo<v8::Value> &info) {
       V8Runtime &runtime = hostObjectProxy->runtime_;
+      v8::Isolate *isolate = info.GetIsolate();
       std::shared_ptr<facebook::jsi::HostObject> hostObject = hostObjectProxy->hostObject_;
       if (!hostObject) {
         // Released during runtime teardown; the shell outlives its host object.
-        info.GetReturnValue().Set(v8::Undefined(info.GetIsolate()));
+        info.GetReturnValue().Set(v8::Undefined(isolate));
         return;
       }
 
+      EnteredRuntimeGuard entered_guard(&runtime, isolate);
       facebook::jsi::Value result;
       try {
         result = hostObject->get(runtime, propId);
       } catch (const facebook::jsi::JSError &error) {
-        info.GetReturnValue().Set(v8::Undefined(info.GetIsolate()));
+        info.GetReturnValue().Set(v8::Undefined(isolate));
 
         // Schedule to throw the exception back to JS.
-        info.GetIsolate()->ThrowException(runtime.valueReference(error.value()));
+        isolate->ThrowException(runtime.valueReferenceInternal(isolate, error.value()));
         return;
       } catch (const std::exception &ex) {
-        info.GetReturnValue().Set(v8::Undefined(info.GetIsolate()));
+        info.GetReturnValue().Set(v8::Undefined(isolate));
 
         // Schedule to throw the exception back to JS.
-        v8::Local<v8::String> message =
-            v8::String::NewFromUtf8(info.GetIsolate(), ex.what(), v8::NewStringType::kNormal).ToLocalChecked();
-        info.GetIsolate()->ThrowException(v8::Exception::Error(message));
+        isolate->ThrowException(v8::Exception::Error(makeSafeErrorString(isolate, ex.what())));
         return;
       } catch (...) {
-        info.GetReturnValue().Set(v8::Undefined(info.GetIsolate()));
+        info.GetReturnValue().Set(v8::Undefined(isolate));
 
         // Schedule to throw the exception back to JS.
-        v8::Local<v8::String> message =
-            v8::String::NewFromOneByte(
-                info.GetIsolate(),
-                reinterpret_cast<const uint8_t *>("<Unknown exception in host function callback>"),
-                v8::NewStringType::kNormal)
-                .ToLocalChecked();
-        info.GetIsolate()->ThrowException(v8::Exception::Error(message));
+        isolate->ThrowException(
+            v8::Exception::Error(makeSafeErrorString(isolate, "<Unknown exception in host function callback>")));
         return;
       }
 
-      info.GetReturnValue().Set(runtime.valueReference(result));
+      info.GetReturnValue().Set(runtime.valueReferenceInternal(isolate, result));
     }
 
     // V8 14.6: setters use a void return slot.
     static v8::Intercepted SetInternal(
+        HostObjectProxy *hostObjectProxy,
         const facebook::jsi::PropNameID &propId,
         v8::Local<v8::Value> value,
         const v8::PropertyCallbackInfo<void> &info) {
-      HostObjectProxy *hostObjectProxy = GetHostObjectProxy(info);
       V8Runtime &runtime = hostObjectProxy->runtime_;
+      v8::Isolate *isolate = info.GetIsolate();
       std::shared_ptr<facebook::jsi::HostObject> hostObject = hostObjectProxy->hostObject_;
       if (!hostObject) {
         return v8::Intercepted::kNo;
       }
 
+      EnteredRuntimeGuard entered_guard(&runtime, isolate);
+      V8LocalValue valueLocal;
+      const facebook::jsi::Value jsiValue = runtime.createLocalValue(value, valueLocal);
       try {
-        hostObject->set(runtime, propId, runtime.createValue(value));
+        hostObject->set(runtime, propId, jsiValue);
         // Preserve legacy own-property creation after a successful host callback.
         return v8::Intercepted::kNo;
       } catch (const facebook::jsi::JSError &error) {
         // Schedule to throw the exception back to JS.
-        info.GetIsolate()->ThrowException(runtime.valueReference(error.value()));
+        isolate->ThrowException(runtime.valueReferenceInternal(isolate, error.value()));
       } catch (const std::exception &ex) {
         // Schedule to throw the exception back to JS.
-        v8::Local<v8::String> message =
-            v8::String::NewFromUtf8(info.GetIsolate(), ex.what(), v8::NewStringType::kNormal).ToLocalChecked();
-        info.GetIsolate()->ThrowException(v8::Exception::Error(message));
+        isolate->ThrowException(v8::Exception::Error(makeSafeErrorString(isolate, ex.what())));
       } catch (...) {
         // Schedule to throw the exception back to JS.
-        v8::Local<v8::String> message =
-            v8::String::NewFromOneByte(
-                info.GetIsolate(),
-                reinterpret_cast<const uint8_t *>("<Unknown exception in host function callback>"),
-                v8::NewStringType::kNormal)
-                .ToLocalChecked();
-        info.GetIsolate()->ThrowException(v8::Exception::Error(message));
+        isolate->ThrowException(
+            v8::Exception::Error(makeSafeErrorString(isolate, "<Unknown exception in host function callback>")));
       }
       return v8::Intercepted::kYes;
     }
@@ -433,14 +515,20 @@ class V8Runtime : public facebook::jsi::Runtime {
     static HostObjectProxy *GetHostObjectProxy(const v8::PropertyCallbackInfo<T> &info) {
       // V8 14.6: the holder is the object carrying the interceptor.
       v8::Local<v8::Object> obj = info.HolderV2();
-      while (obj->InternalFieldCount() != 1) {
+      while (obj->InternalFieldCount() != 2) {
         // Walk the prototype chain
         v8::Local<v8::Value> proto = obj->GetPrototypeV2();
-        obj = v8::Local<v8::Object>::Cast(proto);
+        if (proto.IsEmpty() || !proto->IsObject()) {
+          std::abort();
+        }
+        obj = proto.As<v8::Object>();
       }
       v8::Local<v8::Value> externalValue = obj->GetInternalField(0).As<v8::Value>();
+      if (externalValue.IsEmpty() || !externalValue->IsExternal()) {
+        std::abort();
+      }
 
-      v8::Local<v8::External> data = v8::Local<v8::External>::Cast(externalValue);
+      v8::Local<v8::External> data = externalValue.As<v8::External>();
       HostObjectProxy *hostObjectProxy = reinterpret_cast<HostObjectProxy *>(data->Value());
 
       if (hostObjectProxy == nullptr) {
@@ -449,92 +537,113 @@ class V8Runtime : public facebook::jsi::Runtime {
       return hostObjectProxy;
     }
 
+    static v8::Local<v8::String> IndexToV8String(v8::Isolate *isolate, uint32_t index) {
+      char buf[16];
+      auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), index);
+      if (ec != std::errc()) {
+        std::abort();
+      }
+      return v8::String::NewFromOneByte(
+                 isolate,
+                 reinterpret_cast<const uint8_t *>(buf),
+                 v8::NewStringType::kNormal,
+                 static_cast<int>(ptr - buf))
+          .ToLocalChecked();
+    }
+
    public:
     // V8 14.6: interceptors explicitly report whether the property was handled.
     static v8::Intercepted Get(v8::Local<v8::Name> v8PropName, const v8::PropertyCallbackInfo<v8::Value> &info) {
-      V8Runtime &runtime = GetHostObjectProxy(info)->runtime_;
-      if (v8PropName->IsString()) {
-        GetInternal(
-            make<facebook::jsi::PropNameID>(
-                V8StringValue::make(runtime.GetIsolate(), v8::Local<v8::String>::Cast(v8PropName))),
-            info);
-      } else if (v8PropName->IsSymbol()) {
-        GetInternal(
-            make<facebook::jsi::PropNameID>(
-                V8SymbolValue::make(runtime.GetIsolate(), v8::Local<v8::Symbol>::Cast(v8PropName))),
-            info);
-      } else {
+      v8::Isolate *isolate = info.GetIsolate();
+      v8::HandleScope handle_scope(isolate);
+      HostObjectProxy *hostObjectProxy = GetHostObjectProxy(info);
+      if (!v8PropName->IsString() && !v8PropName->IsSymbol()) {
         std::abort();
       }
+      V8LocalValue propLocal(v8PropName);
+      GetInternal(hostObjectProxy, make<facebook::jsi::PropNameID>(&propLocal), info);
       return v8::Intercepted::kYes;
     }
 
     // V8 14.6: interceptors explicitly report whether the property was handled.
     static v8::Intercepted GetIndexed(uint32_t index, const v8::PropertyCallbackInfo<v8::Value> &info) {
-      std::string propName = std::to_string(index);
-      V8Runtime &runtime = GetHostObjectProxy(info)->runtime_;
-      GetInternal(
-          facebook::jsi::PropNameID::forString(runtime, facebook::jsi::String::createFromUtf8(runtime, propName)),
-          info);
+      v8::Isolate *isolate = info.GetIsolate();
+      v8::HandleScope handle_scope(isolate);
+      HostObjectProxy *hostObjectProxy = GetHostObjectProxy(info);
+      V8LocalValue propLocal(IndexToV8String(isolate, index));
+      GetInternal(hostObjectProxy, make<facebook::jsi::PropNameID>(&propLocal), info);
       return v8::Intercepted::kYes;
     }
 
     // V8 14.6: interceptors explicitly report whether the property was handled.
     static v8::Intercepted
     Set(v8::Local<v8::Name> v8PropName, v8::Local<v8::Value> value, const v8::PropertyCallbackInfo<void> &info) {
-      V8Runtime &runtime = GetHostObjectProxy(info)->runtime_;
-      if (v8PropName->IsString()) {
-        return SetInternal(
-            make<facebook::jsi::PropNameID>(
-                V8StringValue::make(runtime.GetIsolate(), v8::Local<v8::String>::Cast(v8PropName))),
-            value,
-            info);
-      } else if (v8PropName->IsSymbol()) {
-        return SetInternal(
-            make<facebook::jsi::PropNameID>(
-                V8SymbolValue::make(runtime.GetIsolate(), v8::Local<v8::Symbol>::Cast(v8PropName))),
-            value,
-            info);
-      } else {
+      v8::Isolate *isolate = info.GetIsolate();
+      v8::HandleScope handle_scope(isolate);
+      HostObjectProxy *hostObjectProxy = GetHostObjectProxy(info);
+      if (!v8PropName->IsString() && !v8PropName->IsSymbol()) {
         std::abort();
       }
+      V8LocalValue propLocal(v8PropName);
+      return SetInternal(hostObjectProxy, make<facebook::jsi::PropNameID>(&propLocal), value, info);
     }
 
     // V8 14.6: interceptors explicitly report whether the property was handled.
     static v8::Intercepted
     SetIndexed(uint32_t index, v8::Local<v8::Value> value, const v8::PropertyCallbackInfo<void> &info) {
-      std::string propName = std::to_string(index);
-      V8Runtime &runtime = GetHostObjectProxy(info)->runtime_;
-      return SetInternal(
-          facebook::jsi::PropNameID::forString(runtime, facebook::jsi::String::createFromUtf8(runtime, propName)),
-          value,
-          info);
+      v8::Isolate *isolate = info.GetIsolate();
+      v8::HandleScope handle_scope(isolate);
+      HostObjectProxy *hostObjectProxy = GetHostObjectProxy(info);
+      V8LocalValue propLocal(IndexToV8String(isolate, index));
+      return SetInternal(hostObjectProxy, make<facebook::jsi::PropNameID>(&propLocal), value, info);
     }
 
     // V8 14.6: enumeration receives the interceptor holder, not the receiver.
     static void Enumerator(const v8::PropertyCallbackInfo<v8::Array> &info) {
-      v8::Local<v8::External> data = v8::Local<v8::External>::Cast(info.HolderV2()->GetInternalField(0).As<v8::Value>());
-      HostObjectProxy *hostObjectProxy = reinterpret_cast<HostObjectProxy *>(data->Value());
+      v8::Isolate *isolate = info.GetIsolate();
+      v8::HandleScope handle_scope(isolate);
+      HostObjectProxy *hostObjectProxy = GetHostObjectProxy(info);
 
       if (hostObjectProxy != nullptr && hostObjectProxy->hostObject_) {
         V8Runtime &runtime = hostObjectProxy->runtime_;
         std::shared_ptr<facebook::jsi::HostObject> hostObject = hostObjectProxy->hostObject_;
 
-        std::vector<facebook::jsi::PropNameID> propIds = hostObject->getPropertyNames(runtime);
+        EnteredRuntimeGuard entered_guard(&runtime, isolate);
+        std::vector<facebook::jsi::PropNameID> propIds;
+        try {
+          propIds = hostObject->getPropertyNames(runtime);
+        } catch (const facebook::jsi::JSError &error) {
+          isolate->ThrowException(runtime.valueReferenceInternal(isolate, error.value()));
+          return;
+        } catch (const std::exception &ex) {
+          isolate->ThrowException(v8::Exception::Error(makeSafeErrorString(isolate, ex.what())));
+          return;
+        } catch (...) {
+          isolate->ThrowException(
+              v8::Exception::Error(makeSafeErrorString(isolate, "<Unknown exception in host object enumerator>")));
+          return;
+        }
 
-        v8::Local<v8::Array> result = v8::Array::New(info.GetIsolate(), static_cast<int>(propIds.size()));
-        v8::Local<v8::Context> context = info.GetIsolate()->GetCurrentContext();
+        const size_t propCount = propIds.size();
+        if (propCount > static_cast<size_t>(std::numeric_limits<int>::max())) {
+          isolate->ThrowException(v8::Exception::RangeError(
+              makeSafeErrorString(isolate, "Too many property names returned by HostObject")));
+          return;
+        }
 
-        for (uint32_t i = 0; i < result->Length(); i++) {
+        v8::Local<v8::Array> result = v8::Array::New(isolate, static_cast<int>(propCount));
+        v8::Local<v8::Context> context = isolate->GetCurrentContext();
+
+        for (uint32_t i = 0; i < static_cast<uint32_t>(propCount); i++) {
           v8::Local<v8::Value> propIdValue = runtime.valueRef(propIds[i]);
-          if (!result->Set(context, i, propIdValue).FromJust()) {
-            std::terminate();
-          };
+          if (!result->Set(context, i, propIdValue).FromMaybe(false)) {
+            return;
+          }
         }
 
         info.GetReturnValue().Set(result);
       } else {
-        info.GetReturnValue().Set(v8::Array::New(info.GetIsolate()));
+        info.GetReturnValue().Set(v8::Array::New(isolate));
       }
     }
 
@@ -558,56 +667,72 @@ class V8Runtime : public facebook::jsi::Runtime {
     static void call(HostFunctionProxy &hostFunctionProxy, const v8::FunctionCallbackInfo<v8::Value> &callbackInfo) {
       V8Runtime &runtime = const_cast<V8Runtime &>(hostFunctionProxy.runtime_);
       v8::Isolate *isolate = callbackInfo.GetIsolate();
+      EnteredRuntimeGuard entered_guard(&runtime, isolate);
 
-      std::vector<facebook::jsi::Value> argsVector;
-      for (int i = 0; i < callbackInfo.Length(); i++) {
-        argsVector.push_back(hostFunctionProxy.runtime_.createValue(callbackInfo[i]));
+      constexpr int kStackArgsCount = 8;
+      const int argCount = callbackInfo.Length();
+      // Local handle slots must outlive the jsi::Value array referencing them.
+      V8LocalValue stackLocalSlots[kStackArgsCount];
+      std::unique_ptr<V8LocalValue[]> heapLocalSlots;
+      facebook::jsi::Value stackArgs[kStackArgsCount];
+      std::unique_ptr<facebook::jsi::Value[]> heapArgs;
+
+      V8LocalValue *localSlots = stackLocalSlots;
+      facebook::jsi::Value *argsPtr = stackArgs;
+      if (argCount > kStackArgsCount) {
+        heapLocalSlots = std::make_unique<V8LocalValue[]>(static_cast<size_t>(argCount));
+        heapArgs = std::make_unique<facebook::jsi::Value[]>(static_cast<size_t>(argCount));
+        localSlots = heapLocalSlots.get();
+        argsPtr = heapArgs.get();
       }
 
-      const facebook::jsi::Value &thisVal = runtime.createValue(callbackInfo.This());
+      for (int i = 0; i < argCount; i++) {
+        argsPtr[i] = runtime.createLocalValue(callbackInfo[i], localSlots[i]);
+      }
+
+      V8LocalValue thisLocalSlot;
+      const facebook::jsi::Value thisVal = runtime.createLocalValue(callbackInfo.This(), thisLocalSlot);
 
       facebook::jsi::Value result;
       try {
-        result = hostFunctionProxy.func_(runtime, thisVal, argsVector.data(), callbackInfo.Length());
+        result = hostFunctionProxy.func_(runtime, thisVal, argsPtr, static_cast<size_t>(argCount));
       } catch (const facebook::jsi::JSError &error) {
         callbackInfo.GetReturnValue().Set(v8::Undefined(isolate));
 
         // Schedule to throw the exception back to JS
-        isolate->ThrowException(runtime.valueReference(error.value()));
+        isolate->ThrowException(runtime.valueReferenceInternal(isolate, error.value()));
         return;
       } catch (const std::exception &ex) {
         callbackInfo.GetReturnValue().Set(v8::Undefined(isolate));
 
         // Schedule to throw the exception back to JS
         std::string errMessage = std::string("Exception in HostFunction: ") + ex.what();
-        v8::Local<v8::String> message =
-            v8::String::NewFromUtf8(isolate, errMessage.c_str(), v8::NewStringType::kNormal).ToLocalChecked();
-        isolate->ThrowException(v8::Exception::Error(message));
+        isolate->ThrowException(v8::Exception::Error(makeSafeErrorString(isolate, errMessage.c_str())));
         return;
       } catch (...) {
         callbackInfo.GetReturnValue().Set(v8::Undefined(isolate));
 
         // Schedule to throw the exception back to JS
-        v8::Local<v8::String> message = v8::String::NewFromOneByte(
-                                            isolate,
-                                            reinterpret_cast<const uint8_t *>("Exception in HostFunction: <unknown>"),
-                                            v8::NewStringType::kNormal)
-                                            .ToLocalChecked();
-        isolate->ThrowException(v8::Exception::Error(message));
+        isolate->ThrowException(
+            v8::Exception::Error(makeSafeErrorString(isolate, "Exception in HostFunction: <unknown>")));
         return;
       }
 
-      callbackInfo.GetReturnValue().Set(runtime.valueReference(result));
+      callbackInfo.GetReturnValue().Set(runtime.valueReferenceInternal(isolate, result));
     }
 
    public:
     static void HostFunctionCallback(const v8::FunctionCallbackInfo<v8::Value> &info) {
       TRACEV8RUNTIME_VERBOSE("HostFunctionCallback", TraceLoggingString("start", "op"));
 
-      v8::HandleScope handle_scope(v8::Isolate::GetCurrent());
+      v8::Isolate *isolate = info.GetIsolate();
+      v8::HandleScope handle_scope(isolate);
       v8::Local<v8::External> data = v8::Local<v8::External>::Cast(info.Data());
       HostFunctionProxy *hostFunctionProxy = reinterpret_cast<HostFunctionProxy *>(data->Value());
-      hostFunctionProxy->call(*hostFunctionProxy, info);
+      if (hostFunctionProxy == nullptr) {
+        std::abort();
+      }
+      call(*hostFunctionProxy, info);
 
       TRACEV8RUNTIME_VERBOSE("HostFunctionCallback", TraceLoggingString("end", "op"));
     }
@@ -625,37 +750,6 @@ class V8Runtime : public facebook::jsi::Runtime {
     facebook::jsi::HostFunctionType func_;
     V8Runtime &runtime_;
   };
-
-  template <typename T>
-  class V8PointerValue final : public PointerValue {
-    static V8PointerValue<T> *make(v8::Isolate *isolate, v8::Local<T> objectRef) {
-      return new V8PointerValue<T>(isolate, objectRef);
-    }
-
-    V8PointerValue(v8::Isolate *isolate, v8::Local<T> obj) : v8Object_(isolate, obj) {}
-
-    ~V8PointerValue() {
-      v8Object_.Reset();
-    }
-
-    void invalidate() JSI_NOEXCEPT_15 override {
-      delete this;
-    }
-
-    v8::Local<T> get(v8::Isolate *isolate) const {
-      return v8Object_.Get(isolate);
-    }
-
-   private:
-    v8::Persistent<T> v8Object_;
-
-   protected:
-    friend class V8Runtime;
-  };
-
-  using V8ObjectValue = V8PointerValue<v8::Object>;
-  using V8StringValue = V8PointerValue<v8::String>;
-  using V8SymbolValue = V8PointerValue<v8::Symbol>;
 
   class V8WeakObjectValue final : public PointerValue {
     static V8WeakObjectValue *make(v8::Isolate *isolate, v8::Local<v8::Object> obj) {
@@ -848,13 +942,34 @@ class V8Runtime : public facebook::jsi::Runtime {
   static void GCEpilogueCallback(v8::Isolate *isolate, v8::GCType type, v8::GCCallbackFlags flags);
 
  protected:
-  // RAII wrapper for multi threaded support - order of the various scopes matters
+  // RAII wrapper for multi threaded support - order of the various scopes matters.
+  // Re-entrant calls into the already-entered runtime on the same thread keep a
+  // lightweight HandleScope (to bound Local accumulation) while skipping redundant
+  // Locker, Isolate::Scope, and Context::Scope transitions.
   struct IsolateLocker {
     IsolateLocker(const V8Runtime *runtime)
-        : _locker(makeOptionalLocker(runtime->GetIsolate(), runtime->isolate_data_->enable_multi_thread_)),
-          _isolate_scope(runtime->GetIsolate()),
+        : prev_entered_runtime_(tls_entered_runtime_),
+          need_enter_(needsIsolateEnter(runtime)),
+          _locker(makeOptionalLocker(runtime->GetIsolate(), need_enter_ && runtime->isolate_data_->enable_multi_thread_)),
+          _isolate_scope(makeOptionalIsolateScope(runtime->GetIsolate(), need_enter_)),
           _handle_scope(runtime->GetIsolate()),
-          _context_scope(runtime->GetContextLocal()) {}
+          _context_scope(makeOptionalContextScope(runtime, need_enter_)) {
+      tls_entered_runtime_ = runtime;
+    }
+
+    ~IsolateLocker() {
+      tls_entered_runtime_ = prev_entered_runtime_;
+    }
+
+    static bool needsIsolateEnter(const V8Runtime *runtime) noexcept {
+      if (tls_entered_runtime_ != runtime) {
+        return true;
+      }
+      if (runtime->isolate_data_->enable_multi_thread_ && !v8::Locker::IsLocked(runtime->GetIsolate())) {
+        return true;
+      }
+      return false;
+    }
 
     static std::optional<v8::Locker> makeOptionalLocker(v8::Isolate *isolate, bool enabled) {
       if (enabled) {
@@ -864,11 +979,29 @@ class V8Runtime : public facebook::jsi::Runtime {
       return std::nullopt;
     }
 
+    static std::optional<v8::Isolate::Scope> makeOptionalIsolateScope(v8::Isolate *isolate, bool enabled) {
+      if (enabled) {
+        return std::make_optional<v8::Isolate::Scope>(isolate);
+      }
+
+      return std::nullopt;
+    }
+
+    static std::optional<v8::Context::Scope> makeOptionalContextScope(const V8Runtime *runtime, bool need_enter) {
+      if (!need_enter && V8Runtime::GetCurrent(runtime->GetIsolate()->GetCurrentContext()) == runtime) {
+        return std::nullopt;
+      }
+
+      return std::make_optional<v8::Context::Scope>(runtime->GetContextLocal());
+    }
+
    protected:
+    const V8Runtime *prev_entered_runtime_;
+    bool need_enter_;
     std::optional<v8::Locker> _locker;
-    v8::Isolate::Scope _isolate_scope;
+    std::optional<v8::Isolate::Scope> _isolate_scope;
     v8::HandleScope _handle_scope;
-    v8::Context::Scope _context_scope;
+    std::optional<v8::Context::Scope> _context_scope;
   };
 
   // V8 14.6: instrumentation calls have no surrounding JSI operation scope.
@@ -925,31 +1058,32 @@ class V8Runtime : public facebook::jsi::Runtime {
   v8::Isolate *CreateNewIsolate();
   void createHostObjectConstructorPerContext();
 
-  // Basically convenience casts
+  // Basically convenience casts (caller must own an active v8::HandleScope)
   template <typename T>
-  v8::Local<T> pvRef(const PointerValue *pv) const {
-    v8::EscapableHandleScope handle_scope(isolate_);
-    const V8PointerValue<T> *v8PValue = static_cast<const V8PointerValue<T> *>(pv);
-    return handle_scope.Escape(v8PValue->get(isolate_));
+  v8::Local<T> pvRef(const PointerValue *pv) const noexcept {
+    return static_cast<const V8PointerValueBase *>(pv)->getAs<T>(isolate_);
   }
 
-  v8::Local<v8::String> stringRef(const facebook::jsi::String &str) const {
+  v8::Local<v8::String> stringRef(const facebook::jsi::String &str) const noexcept {
     return pvRef<v8::String>(getPointerValue(str));
   }
-  v8::Local<v8::Value> valueRef(const facebook::jsi::PropNameID &sym) const {
+  v8::Local<v8::Value> valueRef(const facebook::jsi::PropNameID &sym) const noexcept {
     return pvRef<v8::Value>(getPointerValue(sym));
   }
-  v8::Local<v8::Object> objectRef(const facebook::jsi::Object &obj) const {
+  v8::Local<v8::Object> objectRef(const facebook::jsi::Object &obj) const noexcept {
     return pvRef<v8::Object>(getPointerValue(obj));
   }
-  v8::Local<v8::Symbol> symbolRef(const facebook::jsi::Symbol &sym) const {
+  v8::Local<v8::Symbol> symbolRef(const facebook::jsi::Symbol &sym) const noexcept {
     return pvRef<v8::Symbol>(getPointerValue(sym));
   }
 #if JSI_VERSION >= 6
-  v8::Local<v8::BigInt> bigIntRef(const facebook::jsi::BigInt &bigInt) const {
+  v8::Local<v8::BigInt> bigIntRef(const facebook::jsi::BigInt &bigInt) const noexcept {
     return pvRef<v8::BigInt>(getPointerValue(bigInt));
   }
 #endif
+  v8::Local<v8::Value> valueReferenceInternal(v8::Isolate *isolate, const facebook::jsi::Value &value) const;
+  facebook::jsi::Value createValueInternal(v8::Isolate *isolate, v8::Local<v8::Value> value) const;
+  facebook::jsi::Value createLocalValue(v8::Local<v8::Value> value, V8LocalValue &slot) const;
   v8::Local<v8::Value> valueReference(const facebook::jsi::Value &value);
   facebook::jsi::Value createValue(v8::Local<v8::Value> value) const;
 
@@ -966,6 +1100,7 @@ class V8Runtime : public facebook::jsi::Runtime {
   v8::Isolate::CreateParams create_params_;
 
   v8::Persistent<v8::Function> host_object_constructor_;
+  v8::Global<v8::External> host_object_tag_;
 
   HostObjectLifetimeTrackers host_object_lifetime_tracker_list_;
   // Trackers whose objects were collected, awaiting release outside the GC.
@@ -977,6 +1112,7 @@ class V8Runtime : public facebook::jsi::Runtime {
 
   // V8 14.6: reuse an unentered isolate without retaining it on its creating thread.
   static thread_local std::weak_ptr<v8::Isolate> tls_isolate_;
+  static thread_local const V8Runtime *tls_entered_runtime_;
   std::shared_ptr<v8::Isolate> isolate_owner_;
 
   bool ignore_unhandled_promises_{false};

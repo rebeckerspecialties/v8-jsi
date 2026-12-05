@@ -269,8 +269,8 @@
       "revision": "5424838ddaf",
       "kind": "ported",
       "sha256": "a6746e07b3456e7e00f1c6171b97d37264317cc8d9b364d9ec1606aa38a5487a",
-      "outputSha256": "6b2d117f6f7bc232f154fecbb62cb959c314983440e7bf96f4a67269bc56d3de",
-      "adaptations": "Drain the last inspector dispatch gate before isolate entry; use engine ETW stack-walking flags; replace rejected code caches after recompilation; continue exception handler search after tracing; keep the platform out of static destruction; own host proxies and lifetime trackers, queue collected trackers for capture release outside GC, and keep proxy shells alive during teardown."
+      "outputSha256": "d710467ef98f7889c50bc17c76378ca77bbea098d25174849d1ffbfdf2cf481e",
+      "adaptations": "Drain the last inspector dispatch gate before isolate entry; use engine ETW stack-walking flags; replace rejected code caches after recompilation; continue exception handler search after tracing; keep the platform out of static destruction; own host proxies and lifetime trackers, queue collected trackers for capture release outside GC, and keep proxy shells alive during teardown; optimize JSI call/property/value hotpaths with unified handle base, zero-clone valueReferenceInternal, small-buffer argv, O(1) tagged isHostObject, ETW-gated function naming, and RAII call depth; fix bigintToString multi-word buffer overflow and division bugs, clonePropNameID Symbol handling, callAsConstructor error leak, and bounds/TryCatch checks."
     },
     {
       "path": "src/legacy/V8JsiRuntime_impl.h",
@@ -278,8 +278,8 @@
       "revision": "5424838ddaf",
       "kind": "ported",
       "sha256": "f3bc13d5e10dc5c20f165c71eead31823ddf1d00401e1799129bd737001d38d3",
-      "outputSha256": "d9c0de7db91927b3732377ca68196a601944d6d108f6162971d4db6fa66bd8d2",
-      "adaptations": "Own the platform through a raw pointer that only disposePlatform() deletes, so process exit never runs ~DefaultPlatform; own host proxies and lifetime trackers, queue collected trackers for capture release outside GC, and keep proxy shells alive during teardown."
+      "outputSha256": "15625b6955bf03188a198b625bab0b3d813a9bf127b31abdcce39db5c896b604",
+      "adaptations": "Own the platform through a raw pointer that only disposePlatform() deletes, so process exit never runs ~DefaultPlatform; own host proxies and lifetime trackers, queue collected trackers for capture release outside GC, and keep proxy shells alive during teardown; unify V8PointerValueBase with stack-backed V8LocalValue for zero-alloc HostFunction/HostObject callbacks, add re-entrant IsolateLocker/EnteredRuntimeGuard fast path, and cache host_object_tag_."
     },
     {
       "path": "src/legacy/IsolateData.h",
@@ -484,7 +484,7 @@
       "origin": "src/etw/tracing.h",
       "revision": "b98f3c0ba6d",
       "kind": "shared",
-      "sha256": "4e83dfc4a884b3568f81b7733b8c1f5560fb75b20e733d12bf25c7ad4dcbe788"
+      "sha256": "75e7706270716963732920346cb0a74f28eb3ba2f89585f1d35354dbc0b3e105"
     },
     {
       "path": "src/etw/tracing.man",
@@ -535,7 +535,7 @@
       "revision": "6c0f70bdfd9",
       "kind": "test",
       "sha256": "1525c4271990bcfca4473a8fc8d35e4232be500b50217ec1d3384c60ebbb58f6",
-      "outputSha256": "df7fc2a17dbdc8979ed421c82d75764d98d0b4f2ba6bb1d2c8a8c608ea929213"
+      "outputSha256": "612a6f376e73a8dd693e5edf55043f7275cbe84c4a2ca8e8547d6953b34f3288"
     },
     {
       "path": "src/legacy/jsi/test/testlib.h",
